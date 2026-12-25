@@ -282,6 +282,16 @@ impl MediaCache {
         self.full_queue.clear();
         self.in_flight_thumb.clear();
     }
+
+    /// After an entry is removed from the list, every index-keyed map is stale
+    /// (indexes shift). Drop RAM frames and thumb bookkeeping; thumbnails for
+    /// the shifted entries reload quickly from the on-disk cache, and any
+    /// in-flight results are path-checked by the caller before use.
+    pub fn invalidate_indexes(&mut self) {
+        self.full_ram.clear();
+        self.full_queue.clear();
+        self.in_flight_thumb.clear();
+    }
 }
 
 fn thumb_cache_key(entry: &MediaEntry) -> String {

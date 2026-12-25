@@ -4,6 +4,7 @@ mod app;
 mod cache;
 mod decoder;
 mod heif_wic;
+mod platform;
 mod scanner;
 mod video;
 mod win_blur;

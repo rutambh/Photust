@@ -62,6 +62,8 @@ through VLC when present) — works out of the box.
 | Input | Action |
 |---|---|
 | `←` / `→` | Previous / next photo or video |
+| `Delete` or trash button (bottom bar) | Send current photo/video to the **Recycle Bin** (recoverable, like Explorer) |
+| `Shift+Delete` | Delete permanently (no Recycle Bin) |
 | Click a thumbnail in the bottom strip | Jump to that photo |
 | Click the photo | Close (Picasa-style) |
 | Double-click / `Space` | Toggle fit ↔ 1:1 actual pixels |
@@ -109,7 +111,8 @@ Requires a stable Rust toolchain (`rustup`). The release binary embeds the icon
 photust.exe                  portable binary (repo root)
 src/
   main.rs                    entry point, window setup
-  app.rs                     UI, navigation, filmstrip, shortcuts
+  app.rs                     UI, navigation, filmstrip, shortcuts, delete
+  platform.rs                Recycle Bin / permanent delete (Windows shell)
   cache.rs                   latest-wins decode queues + thumbnail cache
   decoder.rs                 JPEG (zune-jpeg), RAW previews, HEIF routing, resize
   heif_wic.rs                HEIF/HEIC/AVIF via Windows WIC

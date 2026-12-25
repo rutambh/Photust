@@ -231,6 +231,55 @@ impl PhotustApp {
         }
     }
 
+    /// Delete the photo/video on screen.
+    /// `permanent == false` (Delete key / trash button): Recycle Bin, like
+    /// Explorer. `permanent == true` (Shift+Delete): erased for good.
+    /// On success the next item (or previous, if the last was deleted) shows;
+    /// when the folder becomes empty the empty state appears.
+    fn delete_current(&mut self, permanent: bool) {
+        let Some(entry) = self.entries.get(self.current).cloned() else {
+            return;
+        };
+
+        // Release any handle on the file first (video player especially) so
+        // Windows lets us remove it, and cancel queued decodes of it.
+        if self.video.current_path.as_deref() == Some(entry.path.as_path()) {
+            self.video.stop();
+            self.video.current_path = None;
+        }
+        self.cache.clear_wanted_image();
+
+        let result = if permanent {
+            crate::platform::delete_permanent(&entry.path)
+        } else {
+            crate::platform::recycle_file(&entry.path)
+        };
+        if let Err(e) = result {
+            self.current_load_err = Some(format!("Could not delete {}:\n{}", entry.file_name, e));
+            return;
+        }
+
+        // Indexes shift after removal — every index-keyed map must go.
+        self.thumb_tex.clear();
+        self.cache.invalidate_indexes();
+        self.entries.remove(self.current);
+        self.current_tex = None;
+        self.video_tex = None;
+        self.current_gpu_rot = 0;
+        self.current_img_size = (0, 0);
+        self.current_load_err = None;
+        self.loading_index = None;
+
+        if self.entries.is_empty() {
+            self.current = 0;
+            return;
+        }
+        if self.current >= self.entries.len() {
+            self.current = self.entries.len() - 1;
+        }
+        self.load_current();
+    }
+
     fn upload_current_texture(&mut self, ctx: &egui::Context, img: &DecodedImage) {
         let color_img = ColorImage::from_rgba_unmultiplied(
             [img.width as usize, img.height as usize],
@@ -401,6 +450,35 @@ impl PhotustApp {
 
         if esc {
             self.close_now(ctx);
+            return;
+        }
+        // Delete key: read modifiers from the raw key *event*, not end-of-frame
+        // state — if Shift is released in the same frame batch, frame-level
+        // modifiers wrongly read "no shift" and Shift+Delete would recycle
+        // instead of erasing permanently.
+        let delete_pressed = ctx.input(|i| {
+            i.events
+                .iter()
+                .find_map(|e| match e {
+                    egui::Event::Key {
+                        key: Key::Delete,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } => Some(modifiers.shift),
+                    _ => None,
+                })
+                // Fallback if no per-event record: frame-level key state.
+                .or_else(|| {
+                    if i.key_pressed(Key::Delete) {
+                        Some(i.modifiers.shift)
+                    } else {
+                        None
+                    }
+                })
+        });
+        if let Some(shift) = delete_pressed {
+            self.delete_current(shift);
             return;
         }
         if left {
@@ -966,7 +1044,7 @@ impl PhotustApp {
         }
 
         // Classic Picasa compact metallic/glass toolbar with crisp VECTOR icons (zero missing glyphs!)
-        let bar_w = 396.0_f32;
+        let bar_w = 444.0_f32;
         let bar_h = 28.0_f32;
         let bar_rect = Rect::from_center_size(
             Pos2::new(screen_rect.center().x, screen_rect.bottom() - 18.0),
@@ -1080,14 +1158,14 @@ impl PhotustApp {
         draw_right_arrow_icon(ui.painter(), r_next.center(), 5.5, icon_fg);
 
         // Rotate CW vector icon
-        let r_rot = Rect::from_center_size(Pos2::new(bar_rect.right() - 102.0, cy), Vec2::new(28.0, 22.0));
+        let r_rot = Rect::from_center_size(Pos2::new(bar_rect.right() - 150.0, cy), Vec2::new(28.0, 22.0));
         if bar_hit(ui, r_rot, "tb_rot") {
             self.rotation_steps = (self.rotation_steps + 1) % 4;
         }
         draw_rotate_icon(ui.painter(), r_rot.center(), 5.5, icon_fg);
 
         // Filmstrip toggle
-        let r_strip = Rect::from_center_size(Pos2::new(bar_rect.right() - 62.0, cy), Vec2::new(42.0, 22.0));
+        let r_strip = Rect::from_center_size(Pos2::new(bar_rect.right() - 106.0, cy), Vec2::new(42.0, 22.0));
         if bar_hit(ui, r_strip, "tb_strip") {
             self.show_filmstrip = !self.show_filmstrip;
         }
@@ -1102,6 +1180,25 @@ impl PhotustApp {
                 Color32::from_rgb(175, 180, 190)
             },
         );
+
+        // Delete (to Recycle Bin, like Explorer's Delete key)
+        let r_del = Rect::from_center_size(Pos2::new(bar_rect.right() - 58.0, cy), Vec2::new(28.0, 22.0));
+        let del_resp = ui.interact(r_del, Id::new("tb_delete"), Sense::click());
+        let del_fg = if del_resp.hovered() {
+            ui.painter().rect_filled(
+                r_del,
+                Rounding::same(3.0),
+                Color32::from_rgba_unmultiplied(220, 60, 60, 110),
+            );
+            Color32::from_rgb(255, 120, 120)
+        } else {
+            icon_fg
+        };
+        let del_resp = del_resp.on_hover_text("Delete — send to Recycle Bin (Shift+Delete: permanent)");
+        draw_trash_icon(ui.painter(), r_del.center(), 5.5, Stroke::new(1.5_f32, del_fg));
+        if del_resp.clicked() && !self.entries.is_empty() {
+            self.delete_current(false);
+        }
 
         // Close X vector icon
         let r_close = Rect::from_center_size(Pos2::new(bar_rect.right() - 22.0, cy), Vec2::new(26.0, 22.0));
@@ -1155,6 +1252,25 @@ fn draw_right_arrow_icon(p: &egui::Painter, c: Pos2, r: f32, col: Color32) {
         c + Vec2::new(-r * 0.7, r),
     ];
     p.add(Shape::convex_polygon(pts, col, Stroke::NONE));
+}
+
+fn draw_trash_icon(p: &egui::Painter, c: Pos2, r: f32, stroke: Stroke) {
+    // Lid + handle
+    p.line_segment([c + Vec2::new(-r, -r * 0.75), c + Vec2::new(r, -r * 0.75)], stroke);
+    p.line_segment([c + Vec2::new(-r * 0.35, -r * 0.75), c + Vec2::new(-r * 0.35, -r * 1.05)], stroke);
+    p.line_segment([c + Vec2::new(r * 0.35, -r * 0.75), c + Vec2::new(r * 0.35, -r * 1.05)], stroke);
+    p.line_segment([c + Vec2::new(-r * 0.35, -r * 1.05), c + Vec2::new(r * 0.35, -r * 1.05)], stroke);
+    // Body (slightly tapered can)
+    p.line_segment([c + Vec2::new(-r * 0.7, -r * 0.45), c + Vec2::new(-r * 0.5, r)], stroke);
+    p.line_segment([c + Vec2::new(r * 0.7, -r * 0.45), c + Vec2::new(r * 0.5, r)], stroke);
+    p.line_segment([c + Vec2::new(-r * 0.5, r), c + Vec2::new(r * 0.5, r)], stroke);
+    // Inner slats
+    for x in [-0.28_f32, 0.0, 0.28] {
+        p.line_segment(
+            [c + Vec2::new(r * x, -r * 0.15), c + Vec2::new(r * x * 0.8, r * 0.7)],
+            stroke,
+        );
+    }
 }
 
 fn draw_cross_icon(p: &egui::Painter, c: Pos2, r: f32, stroke: Stroke) {
