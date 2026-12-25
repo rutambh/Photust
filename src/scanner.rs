@@ -1,6 +1,11 @@
 use std::cmp::Ordering;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::Arc;
+use std::thread;
+
+use crossbeam_channel::{unbounded, Receiver, Sender};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaKind {
@@ -8,7 +13,7 @@ pub enum MediaKind {
     Video,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MediaEntry {
     pub path: PathBuf,
     pub file_name: String,
@@ -60,6 +65,54 @@ pub fn is_jpeg_extension(path: &Path) -> bool {
             )
         })
         .unwrap_or(false)
+}
+
+/// Background directory scanner: `scan_target` on a worker thread so the UI
+/// thread never blocks on slow folders (network shares, huge OneDrive dirs).
+/// Requests carry a generation; stale pending requests are skipped and stale
+/// results are discarded, so rapid folder changes stay latest-wins.
+pub struct ScanService {
+    tx: Sender<(u64, PathBuf)>,
+    pub rx: Receiver<ScanResult>,
+    latest: Arc<AtomicU64>,
+}
+
+pub struct ScanResult {
+    pub generation: u64,
+    pub entries: Vec<MediaEntry>,
+    pub initial_index: usize,
+}
+
+impl ScanService {
+    pub fn new() -> Self {
+        let (tx, req_rx) = unbounded::<(u64, PathBuf)>();
+        let (res_tx, rx) = unbounded::<ScanResult>();
+        let latest = Arc::new(AtomicU64::new(0));
+        let latest_worker = latest.clone();
+        thread::spawn(move || {
+            while let Ok((generation, target)) = req_rx.recv() {
+                if generation != latest_worker.load(AtomicOrdering::Acquire) {
+                    continue;
+                }
+                let (entries, initial_index) = scan_target(&target);
+                // Drop the result if a newer request superseded this scan
+                // while it was running.
+                if generation == latest_worker.load(AtomicOrdering::Acquire) {
+                    let _ = res_tx.send(ScanResult {
+                        generation,
+                        entries,
+                        initial_index,
+                    });
+                }
+            }
+        });
+        Self { tx, rx, latest }
+    }
+
+    pub fn request(&self, generation: u64, target: PathBuf) {
+        self.latest.store(generation, AtomicOrdering::Release);
+        let _ = self.tx.send((generation, target));
+    }
 }
 
 /// Fast single-pass directory scan for 10K+ files.
@@ -188,6 +241,21 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     }
 
     ab.len().cmp(&bb.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn natural_sort_orders_numbers_numerically() {
+        let mut names = vec!["IMG_10.jpg", "img_2.jpg", "IMG_1.jpg", "IMG_02.jpg", "b.jpg"];
+        names.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(
+            names,
+            vec!["b.jpg", "IMG_1.jpg", "img_2.jpg", "IMG_02.jpg", "IMG_10.jpg"]
+        );
+    }
 }
 
 pub fn format_bytes(bytes: u64) -> String {

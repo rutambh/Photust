@@ -3,10 +3,10 @@
 mod app;
 mod cache;
 mod decoder;
-mod heif_wic;
 mod platform;
 mod scanner;
 mod video;
+mod wic;
 mod win_blur;
 
 use std::path::PathBuf;

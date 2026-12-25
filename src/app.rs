@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::num::NonZeroIsize;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use egui::{
     Align2, Color32, ColorImage, FontId, Id, Key, Pos2, Rect, Rounding, Sense, Shape, Stroke,
@@ -13,7 +14,7 @@ use raw_window_handle::{
 
 use crate::cache::MediaCache;
 use crate::decoder::DecodedImage;
-use crate::scanner::{format_bytes, scan_target, MediaEntry, MediaKind};
+use crate::scanner::{format_bytes, MediaEntry, MediaKind, ScanResult, ScanService};
 use crate::video::{format_time_ms, VideoPlayer};
 
 const MIN_ZOOM: f32 = 0.15;
@@ -78,6 +79,16 @@ pub struct PhotustApp {
     // UI state
     show_filmstrip: bool,
     hwnd_raw: isize,
+
+    // Async folder scanning + focus refresh
+    scan: ScanService,
+    scan_generation: u64,
+    scanning: bool,
+    scan_is_refresh: bool,
+    refresh_pending: bool,
+    folder_path: Option<PathBuf>,
+    was_focused: bool,
+    last_folder_change: Instant,
 }
 
 impl PhotustApp {
@@ -107,6 +118,14 @@ impl PhotustApp {
             is_one_to_one: false,
             show_filmstrip: true,
             hwnd_raw: 0,
+            scan: ScanService::new(),
+            scan_generation: 0,
+            scanning: false,
+            scan_is_refresh: false,
+            refresh_pending: false,
+            folder_path: None,
+            was_focused: false,
+            last_folder_change: Instant::now(),
         };
 
         if let Some(target) = initial_target {
@@ -123,7 +142,14 @@ impl PhotustApp {
     }
 
     fn open_target(&mut self, target: PathBuf) {
-        let (entries, idx) = scan_target(&target);
+        // Directory used for the refresh-on-focus watcher substitute.
+        self.folder_path = if target.is_dir() {
+            Some(target.clone())
+        } else if target.is_file() {
+            target.parent().map(|p| p.to_path_buf())
+        } else {
+            None
+        };
 
         self.video.stop();
         self.video.current_path = None;
@@ -138,11 +164,123 @@ impl PhotustApp {
         // from the previous one (that kept the UI repainting every 16 ms).
         self.loading_index = None;
         self.notice = None;
-        self.entries = entries;
-        self.current = idx;
+        self.entries = Vec::new();
+        self.current = 0;
         self.reset_view();
 
-        if !self.entries.is_empty() {
+        // Scan on a worker thread: first paint is immediate even for huge or
+        // slow (network/OneDrive) folders.
+        self.scan_is_refresh = false;
+        self.refresh_pending = false;
+        self.scanning = true;
+        self.scan_generation += 1;
+        self.last_folder_change = Instant::now();
+        self.scan.request(self.scan_generation, target);
+    }
+
+    /// Bump the scan generation so an in-flight refresh result is dropped
+    /// (e.g. after a local delete, which the older scan didn't know about).
+    fn cancel_pending_refresh(&mut self) {
+        if self.refresh_pending {
+            self.refresh_pending = false;
+            self.scan_generation += 1;
+        }
+    }
+
+    /// Drain completed background scans. Opening a folder replaces the list;
+    /// refresh scans reconcile in place without flicker.
+    fn poll_scan_results(&mut self) {
+        while let Ok(res) = self.scan.rx.try_recv() {
+            if res.generation != self.scan_generation {
+                continue;
+            }
+            if self.scan_is_refresh {
+                self.scan_is_refresh = false;
+                self.refresh_pending = false;
+                self.apply_refresh(res);
+            } else {
+                self.scanning = false;
+                self.entries = res.entries;
+                if self.entries.is_empty() {
+                    self.current = 0;
+                    continue;
+                }
+                self.current = res.initial_index.min(self.entries.len() - 1);
+                self.reset_view();
+                self.load_current();
+            }
+        }
+    }
+
+    fn apply_refresh(&mut self, res: ScanResult) {
+        // Identical listing (the common case): keep every cache, texture and
+        // playback untouched.
+        if res.entries == self.entries {
+            return;
+        }
+        let old_current = self.entries.get(self.current).cloned();
+        let current_path = old_current.as_ref().map(|e| e.path.clone());
+        self.cache.invalidate_indexes();
+        self.thumb_tex.clear();
+        self.loading_index = None;
+        self.current_load_err = None;
+        self.entries = res.entries;
+
+        if self.entries.is_empty() {
+            self.video.stop();
+            self.video.current_path = None;
+            self.video_tex = None;
+            self.current_tex = None;
+            self.current_gpu_rot = 0;
+            self.current_img_size = (0, 0);
+            self.current = 0;
+            self.reset_view();
+            return;
+        }
+
+        if let Some(idx) = current_path.and_then(|p| self.entries.iter().position(|e| e.path == p)) {
+            // The photo on screen still exists — keep it (anchored by path,
+            // not by index, so inserted/deleted neighbours don't swap it).
+            let entry = self.entries[idx].clone();
+            let file_changed = old_current
+                .as_ref()
+                .map(|old| {
+                    old.size_bytes != entry.size_bytes || old.modified_secs != entry.modified_secs
+                })
+                .unwrap_or(true);
+            self.current = idx;
+            match entry.kind {
+                MediaKind::Image if file_changed || self.current_tex.is_none() => {
+                    // Never keep stale pixels: either the file was replaced/
+                    // edited, or it was still decoding when the refresh
+                    // invalidated the queues. Decode it fresh.
+                    self.current_tex = None;
+                    self.current_gpu_rot = 0;
+                    self.current_img_size = (0, 0);
+                    self.reset_view();
+                    self.loading_index = Some(idx);
+                    self.cache.request_current(idx, &entry);
+                }
+                MediaKind::Image => {
+                    self.loading_index = None;
+                }
+                MediaKind::Video => {
+                    if file_changed
+                        || self.video.current_path.as_deref() != Some(entry.path.as_path())
+                    {
+                        self.video.stop();
+                        self.video_tex = None;
+                        self.video.select_and_autoplay(&entry.path);
+                    }
+                    self.loading_index = None;
+                }
+            }
+        } else {
+            // The photo on screen was removed/renamed outside Photust: show
+            // the item now occupying this position.
+            self.current = self.current.min(self.entries.len() - 1);
+            self.current_tex = None;
+            self.video_tex = None;
             self.load_current();
         }
     }
@@ -252,6 +390,9 @@ impl PhotustApp {
         let Some(entry) = self.entries.get(self.current).cloned() else {
             return;
         };
+        // An in-flight refresh scanned before this delete; drop its result so
+        // the deleted file cannot reappear in the list.
+        self.cancel_pending_refresh();
 
         // Release any handle on the file first (video player especially) so
         // Windows lets us remove it, and cancel queued decodes of it.
@@ -297,17 +438,19 @@ impl PhotustApp {
     }
 
     fn upload_current_texture(&mut self, ctx: &egui::Context, img: &DecodedImage) {
-        let color_img = ColorImage::from_rgba_unmultiplied(
-            [img.width as usize, img.height as usize],
-            &img.pixels,
-        );
         self.current_img_size = (img.orig_width, img.orig_height);
         self.current_gpu_rot = img.gpu_rot;
-        self.current_tex = Some(ctx.load_texture(
-            "current_photo",
-            color_img,
-            TextureOptions::LINEAR,
-        ));
+        // Zero-copy upload: `DecodedImage` already holds its pixels as an
+        // `Arc<ColorImage>`, which is exactly what egui's `ImageData::Color`
+        // wants. Reuse the GL texture via `set` instead of allocating a new
+        // one for every photo (keeps one TextureId alive, avoids texture
+        // churn/fragmentation, and drops the extra full-size RGBA copy).
+        let image = img.image.clone();
+        if let Some(ref mut tex) = self.current_tex {
+            tex.set(image, TextureOptions::LINEAR);
+        } else {
+            self.current_tex = Some(ctx.load_texture("current_photo", image, TextureOptions::LINEAR));
+        }
     }
 
     fn close_now(&mut self, ctx: &egui::Context) {
@@ -585,7 +728,33 @@ impl eframe::App for PhotustApp {
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.capture_hwnd_once(frame);
+
+        // Refresh the folder list when the window regains focus (a stand-in
+        // for a live watcher: files added/removed in Explorer show up as soon
+        // as the user returns to Photust). Debounced after folder opens so the
+        // dialog-close focus bounce doesn't trigger a redundant scan.
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        if focused
+            && !self.was_focused
+            && !self.scanning
+            && !self.refresh_pending
+            && self.last_folder_change.elapsed() > Duration::from_millis(1500)
+        {
+            if let Some(folder) = self.folder_path.clone() {
+                self.scan_generation += 1;
+                self.scan_is_refresh = true;
+                self.refresh_pending = true;
+                self.scan.request(self.scan_generation, folder);
+            }
+        }
+        self.was_focused = focused;
+
+        self.poll_scan_results();
         self.poll_background_results(ctx);
+
+        if self.scanning || self.refresh_pending {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
 
         // CRITICAL FIX: Keep waking up until BOTH the sharp full-res photo AND all visible
         // thumbnails have arrived! Otherwise egui sleeps and leaves blurry preview / grey boxes.
@@ -644,6 +813,16 @@ impl eframe::App for PhotustApp {
                 // Slim edge-to-edge filmstrip + classic Picasa vector toolbar
                 self.draw_bottom_chrome(ui, screen_rect, ctx);
                 self.draw_notices(ui, screen_rect, ctx);
+
+                // Small unobtrusive version tag (bottom-left): makes it
+                // obvious when a stale installed copy is being launched.
+                ui.painter().text(
+                    Pos2::new(screen_rect.left() + 12.0, screen_rect.bottom() - 10.0),
+                    Align2::LEFT_CENTER,
+                    concat!("Photust v", env!("CARGO_PKG_VERSION")),
+                    FontId::proportional(10.0),
+                    Color32::from_rgba_unmultiplied(220, 228, 240, 110),
+                );
             });
     }
 }
@@ -720,7 +899,11 @@ impl PhotustApp {
         ui.painter().text(
             center + Vec2::new(0.0, 4.0),
             Align2::CENTER_CENTER,
-            "Drop a photo, video, or folder here",
+            if self.scanning {
+                "Loading folder…"
+            } else {
+                "Drop a photo, video, or folder here"
+            },
             FontId::proportional(13.0),
             Color32::from_rgb(190, 200, 215),
         );

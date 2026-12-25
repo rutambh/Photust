@@ -96,14 +96,23 @@ Requires a stable Rust toolchain (`rustup`). The release binary embeds the icon
 
 ## How it stays fast and light
 
+- **DCT-scaled JPEG decoding via Windows WIC**: JPEG previews and thumbnail fallbacks are
+  decoded directly at a 1/2, 1/4 or 1/8 rung instead of full resolution and then resized
+  — roughly 2–2.5× faster and a fraction of the peak memory (no native-resolution buffer).
 - Decoding is **latest-wins**: rapid arrow presses never queue stale photos and never
   decode skipped ones. One decoder thread serves the photo on screen; thumbnail workers
   wait while the main photo decodes, so the filmstrip can't starve it.
+- **Zero-copy texture upload**: decoded pixels are already an `Arc<ColorImage>`; the GPU
+  texture is reused (`TextureHandle::set`) between photos instead of being recreated.
 - EXIF orientation is applied **after** downscaling (and pure rotations are done by the
   GPU at draw time) — portrait phone photos avoid a second full-size pixel copy.
 - Thumbnails use embedded EXIF previews when present, an on-disk cache otherwise
   (bounded), and only the filmstrip's visible thumbnails are decoded.
+- **Folder scanning runs on a worker thread**, so the first frame is immediate even for
+  huge or slow folders. Returning focus to the app refreshes the folder listing (new or
+  removed files show up, the current photo stays anchored by path).
 - At most two full-size frames are kept in RAM. No full-resolution neighbour prefetch.
+- The version is shown bottom-left, so it's obvious which build is running.
 
 ## Project layout
 
@@ -114,9 +123,9 @@ src/
   app.rs                     UI, navigation, filmstrip, shortcuts, delete
   platform.rs                Recycle Bin / permanent delete (Windows shell)
   cache.rs                   latest-wins decode queues + thumbnail cache
-  decoder.rs                 JPEG (zune-jpeg), RAW previews, HEIF routing, resize
-  heif_wic.rs                HEIF/HEIC/AVIF via Windows WIC
-  scanner.rs                 folder scan, natural sorting, format classification
+  decoder.rs                 JPEG/HEIF/RAW decode pipelines, EXIF orientation, resize
+  wic.rs                     Windows WIC: DCT-scaled JPEG + HEIF/HEIC/AVIF
+  scanner.rs                 async folder scanning, natural sort, format classification
   video.rs                   optional libVLC playback (system or bundled VLC)
   win_blur.rs                Picasa-style darkened desktop backdrop
 assets/                      icon + Windows resource file
