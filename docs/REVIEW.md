@@ -1,4 +1,4 @@
-# Photust — End-to-End Review (v0.3.3)
+# Photust — End-to-End Review (v0.3.4)
 
 Scope: whole app, stack, data flow, memory and speed budgets, remaining risks and a
 prioritised improvement roadmap. Primary goals: **fastest image loading** and
@@ -14,7 +14,9 @@ main.rs
   ├─ decoder::resize_rgba_fast(...,1920)  cap backdrop memory
   └─ eframe/egui window ── PhotustApp (app.rs, UI thread)
         │  ScanService (scanner.rs)  worker thread: directory listing + natural sort
-        │                            latest-wins by generation; refresh on window focus
+        │                            latest-wins by generation; refresh on focus
+        │  FolderWatcher (watcher.rs) FindFirstChangeNotificationW + 350 ms quiet debounce
+        │  UpdateChecker (update.rs)   one-shot WinHTTP GET of main/Cargo.toml version
         │  load_current() / navigate()
         ├─ MediaCache (cache.rs)
         │     ├─ FullQueue ── 1 decoder thread ──▶ full_rx ──▶ reused GPU texture ("current_photo")
@@ -104,6 +106,41 @@ delete cannot alias onto the wrong photo.
   decode pipeline + simulated GPU rotation, scaled-preview rung and dimensions,
   thumbnail fallback, natural sort.
 
+**Tier 1 (remaining) — 0.3.4**
+
+- **Adaptive preview resolution**: `MediaCache::set_max_dim` is updated every frame from
+  the physical screen's longest edge, clamped 2560–3840. 1080p/1440p keep the 2048 rung;
+  a 4K panel asks for 3840 and keeps the native 4096 DCT rung (the ≤1.25× post-resize
+  skip avoids an extra resample pass). Steady-state RAM still bounded by the 2-frame LRU.
+- **Lazy native-resolution decode on zoom**: when the shown photo is physically larger
+  than its decoded buffer (zoom/1:1 or preview upscaled past its rung) the decoder
+  re-runs once with `max_dim = u32::MAX`; the result replaces the preview in the LRU under
+  the same index and zoom/pan are untouched. Never triggered while a thumbnail
+  placeholder is on screen.
+- **RGB-only intermediates**: `Pix::{Rgb, Rgba}` flows through orientation, mirrored-EXIF
+  baking and `U8x3`/`U8x4` SIMD resize; `image`-crate opaque sources use `into_rgb8()`,
+  zune-jpeg outputs `ColorSpace::RGB`, WIC's 24-bit JPEG output stays RGB. Color32
+  conversion happens once at the end (or into opaque RGBA for thumbnails). Alpha sources
+  keep RGBA (transparency test added). Removes a full-size RGBA buffer on every
+  non-WIC path, a quarter of the peak bytes there.
+- **Live folder watcher** (`src/watcher.rs`): per-folder `FindFirstChangeNotificationW`
+  (non-recursive name/size/last-write/creation filter) on a worker thread waiting on
+  the change handle plus a stop event. A 350 ms quiet period debounces bursts into one
+  refresh scan; switching folders signals stop and starts a fresh watch; events arriving
+  mid-scan stay dirty and run next. Focus refresh remains as a fallback (network shares).
+  Unit tests cover new-file notification, unwatch, and folder switching.
+- **In-app update hint** (`src/update.rs`): startup background thread fetches `Cargo.toml`
+  from `main` via WinHTTP (automatic→default proxy fallback, 3–4 s timeouts, redirects,
+  64 KB cap, HTTPS, status 200 only), parses the `[package] version` and semver-compares
+  numerically. When newer, a small top-right pill "Update vX — open releases" appears;
+  clicking opens the releases page. Any failure is silent. The parser/comparator have
+  tests, plus an `#[ignore]` live-network smoke test.
+- **Video frame pipeline**: libvlc writes RGBA straight into a `Vec<Color32>` (same bytes,
+  `repr(transparent)`), `take_frame` swaps it with a recycled spare buffer under the lock
+  (no 2 MB clone), the upload reuses `Arc<ColorImage>` once egui releases it, and old
+  pixel buffers go back to the player's spare pool. `ColorImage::from_rgba_unmultiplied`
+  (per-pixel premultiply pass) is gone.
+
 ---
 
 ## 3. Current cost model (synthetic 4096×3072 EXIF-6 JPEG, 3.87 MB, best of runs)
@@ -120,6 +157,10 @@ delete cannot alias onto the wrong photo.
 Full-path speedup ≈ 2.2×, thumbnail fallback ≈ 2.6×; peak decode memory fell from ~70 MB
 to ~25 MB. Warm thumbnails and EXIF thumbnails are unchanged (<1 ms).
 
+v0.3.4 leaves the JPEG path unchanged; it extends the 4K case to the native 4096 rung
+(no post-resize pass), makes non-WIC opaque decodes RGB-only until the final Color32
+write (~25% less peak on those paths), and removes the video per-frame clone/premultiply.
+
 **Takeaway:** steady-state is lean and the biggest spikes are gone. Remaining memory is
 mostly the unavoidable 2-frame LRU plus CPU/GPU copies inherent to `ColorImage` and
 OpenGL upload.
@@ -128,30 +169,29 @@ OpenGL upload.
 
 ## 4. Remaining risks & bugs to watch
 
-1. **Installed copy drift.** Still possible if a future build is run from the repo root
-   without re-running the installer. The version label and CI artifacts help; an
-   in-app update check or installer hash compare is still worth adding.
+1. **Installed copy drift.** Still possible for the same version if a build is run from
+   the repo root without re-running the installer. The version label, the update hint
+   (only newer on `main`) and CI artifacts mitigate it; an installer hash compare would
+   close it fully.
 2. **HEIF orientation.** WIC returns stored frame pixels; iPhone HEIC may carry
    container `irot`/EXIF rotation. Needs verification with a real portrait HEIC; may
    need a WIC flip-rotator or EXIF pass for HEIF.
 3. **HEIF error UX.** If Store extensions are missing the error is clear, but a
    one-click "open in Photos" fallback would be friendlier.
-4. **Refresh only on focus, not a live watcher.** Files added/removed while Photust is
-   already focused appear only after switching away and back (or reopening). A debounced
-   `ReadDirectoryChangesW` watcher would close this gap without polling.
-5. **Rung choice can undershoot the 2560 cap.** On a 1440p/4K display the 2048 rung is
-   used for a 12 MP photo (80% of target): crisp at 1080p, slightly upscaled at 1440p.
-   Tune the 75% threshold or adapt to monitor size/DPI, and decode full-res on demand
-   for deep zoom.
-6. **Fallback decoders still full-res RGBA.** Non-JPEG formats, RAW embedded previews
-   and the rare WIC-failure JPEG path read full frames and convert RGBA→Color32
-   (double buffer transiently). RAW also reads the whole file into memory to find the
-   embedded preview. RGB-only resize (`U8x3`) and memory-mapped/streamed RAW scanning
-   would cut these.
-7. **Video path allocation churn.** Every VLC frame clones the ~2 MB buffer, converts
-   to `ColorImage` (another 2 MB) and re-uploads. Ring-buffer + preallocated conversion
-   would cut allocations/CPU. Aspect is letterboxed inside 16:9. Stop/play call libvlc
-   synchronously on the UI thread.
+4. **Watcher is non-recursive and best-effort.** Matches the non-recursive scan, so
+   subfolder changes don't refresh (by design). Network shares may not deliver
+   notifications — focus refresh stays as fallback; a re-arm failure ends the watch until
+   the folder is reopened.
+5. **Lazy full-res is one-shot per view.** It requests native resolution once per photo
+   view when zoom exceeds the decoded buffer; it does not downgrade after zooming back
+   out (the 2-frame LRU keeps it until navigating away).
+6. **Fallback decoders still read whole files / full frames.** RAW scans the whole file
+   for the largest embedded JPEG (un-mapped); non-JPEG still decodes the full frame
+   before downscaling (now RGB when opaque). Memory-mapped/streamed RAW scanning and
+   decode-time downscaling would cut these.
+7. **Video aspect & stop.** Frames are still letterboxed inside the fixed 16:9
+   `960×540` target (no libvlc size/format negotiation yet), and `stop/start` calls
+   libvlc synchronously on the UI thread (this VLC 3.0.24 DLL lacks `stop_async`).
 8. **Thumbnail cache is uncompressed RGBA** (96 px → ~27 KB each, 2000 files ≈ 54 MB)
    and fixed 96 px; on high-DPI displays 2× the 58×36 slot would look sharper.
 9. **Scanning** is off the UI thread now, but a single worker still can't cancel an
@@ -159,7 +199,9 @@ OpenGL upload.
    Splitting or passing cancellation would help on flaky shares.
 10. **No clippy/fmt gate, no logs, no panic hook.** Tests run in CI now; lint/format
     gating and a lightweight rotating log would catch more and aid field reports.
-11. **Minor UX:** no rename (F2), multi-select (Ctrl/Shift), sort options (date/size),
+11. **Update check needs network and only compares `main`'s version.** It is one HTTPS
+    GET at startup, silent when offline; it does not download or install anything.
+12. **Minor UX:** no rename (F2), multi-select (Ctrl/Shift), sort options (date/size),
     slideshow, Home/End/PageUp/Down, EXIF panel, copy path; `R` rotation is view-only;
     no single-instance IPC (double-click spawns a second window).
 
@@ -174,34 +216,29 @@ OpenGL upload.
 - Async folder scan, refresh on focus, path-anchored reconciliation.
 - Version label + installer version + unit tests in CI.
 
-### Tier 1 — next biggest levers
+### Done in 0.3.4 (remaining Tier 1)
 
-1. **Adaptive preview resolution.** `max_dim` = max(2560, monitor long edge in physical
-   pixels); allow the 1/1 rung on 4K/5K monitors or when zooming past the rung's
-   resolution, and decode full-res lazily on zoom. Also tune the 75% rung threshold
-   (e.g. prefer the rung above when it is ≤ 1.5× target instead of ≤ 1.25×).
-2. **RGB-only intermediate buffers** for zune/RAW/`image` fallbacks (`U8x3` resize,
-   convert to RGBA only after resizing) and output directly into `Color32` where
-   possible to remove the RGBA→Color32 double buffer.
-3. **Live folder watcher** (`ReadDirectoryChangesW`, debounced) replacing/augmenting
-   focus refresh; keeps the list current while the window stays focused.
-4. **Video frame pipeline**: ring-buffered handoff, background start/stop, true frame
-   aspect ratio, no per-frame `Vec` clone.
-5. **In-app update/version story**: check GitHub releases for `v0.3.x` and show an
-   "update available" hint; avoids stale installed copies for good.
+- Adaptive preview resolution (physical screen edge, 2560–3840) + native-res lazy decode
+  on zoom; the 4096 rung on 4K is kept without a post-resize pass.
+- RGB-only intermediates for zune/`image`/opaque WIC outputs; one-pass Color32 conversion.
+- Live folder watcher (`FindFirstChangeNotificationW`, 350 ms debounce) plus focus
+  fallback.
+- Video frame handoff without cloning, recycled upload buffers, no premultiply pass.
+- In-app update hint via silent WinHTTP check of `main/Cargo.toml` version.
 
-### Tier 2 — polish & further gains
+### Next — biggest remaining levers
 
-6. **High-DPI thumbnails**: decode to 2× slot size, store compressed (JPEG/WebP) or
-   quantized in the disk cache; prefetch only one screen width beyond the strip.
-7. **HEIC orientation verification** with real iPhone samples; EXIF/`irot` fallback
-   if WIC doesn't rotate.
-8. **RAW without whole-file buffering**: stream-scan for the largest embedded JPEG or
-   memory-map the file; skip the `read_to_end` for 50 MB+ raws.
-9. **Feature basics users expect:** rename (F2), sort order (date/name), multi-select
+1. **HEIF rotation verification** with real portrait iPhone samples (`irot`/EXIF).
+2. **High-DPI thumbnails**: decode to 2× slot size, store compressed (JPEG/WebP) in the
+   disk cache; prefetch only one screen width beyond the strip.
+3. **RAW without whole-file buffering**: stream-scan for the largest embedded JPEG or
+   memory-map the file; decode-time downscaling for large non-JPEG stills.
+4. **Video aspect ratio** via format/size negotiation and background stop/start where
+   the VLC version supports it.
+5. **Feature basics users expect:** rename (F2), sort order (date/name), multi-select
    with `Ctrl`/`Shift`, slideshow (`F5`), EXIF/caption panel toggle, copy path.
-10. **Single instance:** forward a second launch's file argument to the running
-    window via named pipe, so double-clicking many photos doesn't spawn processes.
+6. **Single instance:** forward a second launch's file argument to the running
+   window via named pipe, so double-clicking many photos doesn't spawn processes.
 
 ### Tier 3 — engineering hygiene
 
@@ -220,11 +257,13 @@ OpenGL upload.
   frames, lean GPU caches, sub-ms warm thumbnails, optional VLC, and now DCT-scaled
   JPEG decode for both previews and thumbnail fallbacks.
 - **For speed:** scaled decode delivered the largest win (preview ~132 → ~60 ms,
-  thumbnail fallback ~113 → ~43 ms on a 12 MP JPEG); next is adaptive resolution for
-  high-DPI/4K displays and live folder watching.
+  thumbnail fallback ~113 → ~43 ms on a 12 MP JPEG); v0.3.4 adds adaptive resolution for
+  high-DPI/4K displays, a live folder watcher, lazy native decode on zoom, and a
+  copy-free video frame handoff.
 - **For memory:** per-decode peak dropped from ~70 MB to ~25 MB; steady state is
-  ≈35 MB RAM + ≈16 MB VRAM. RGB-only intermediates for non-JPEG/RAW paths and a
-  compressed thumbnail cache are the remaining easy wins.
-- **For reliability:** tests now cover the tricky parts (EXIF 1–8, scaled rung path,
-  thumbnail fallback, natural sort) and run in CI; after that, verify HEIC orientation,
-  add a live watcher, and gate clippy/fmt + logging.
+  ≈35 MB RAM + ≈16 MB VRAM. Opaque non-WIC paths are now RGB through resize (no RGBA
+  intermediate); a compressed high-DPI thumbnail cache and mapped RAW scanning are the
+  next easy wins.
+- **For reliability:** tests cover EXIF 1–8, scaled rung path, thumbnail fallback,
+  natural sort, RGB/RGBA intermediates, alpha preservation, the folder watcher and the
+  update version parser; after that, verify HEIC orientation and gate clippy/fmt.

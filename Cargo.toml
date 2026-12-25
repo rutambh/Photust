@@ -1,6 +1,6 @@
 [package]
 name = "photust"
-version = "0.3.3"
+version = "0.3.4"
 edition = "2021"
 description = "Photust - Ultra-fast Picasa-style photo and video viewer written in Rust"
 build = "build.rs"
@@ -20,12 +20,17 @@ lru = "0.12"
 directories = "5"
 ahash = "0.8"
 
-# Windows-only: HEIF/HEIC still-image decoding via the WIC codec stack.
+# Windows-only: WIC imaging (HEIF + scaled JPEG), folder change notifications
+# and the update check over WinHTTP.
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", default-features = false, features = [
     "Win32_Foundation",
     "Win32_Graphics_Imaging",
+    "Win32_Networking_WinHttp",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_Threading",
 ] }
 
 [profile.release]

@@ -29,14 +29,64 @@ pub struct DecodedImage {
     pub image: Arc<ColorImage>,
 }
 
-/// Result of the RGBA decode pipeline (shared by full previews and thumbnails).
+/// Pixel storage for an intermediate decoded frame.
+///
+/// Opaque sources stay 3 bytes per pixel (RGB) all the way through orientation
+/// and SIMD resizing, and are only widened when written into the final
+/// `Color32` (or RGBA thumbnail) buffer. That removes a full-resolution RGBA
+/// buffer (~25% of the peak) from every non-WIC path.
+pub enum Pix {
+    Rgb(Vec<u8>),
+    Rgba(Vec<u8>),
+}
+
+impl Pix {
+    fn bpp(&self) -> usize {
+        match self {
+            Pix::Rgb(_) => 3,
+            Pix::Rgba(_) => 4,
+        }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Pix::Rgb(v) | Pix::Rgba(v) => v,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.bytes().is_empty()
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        match self {
+            Pix::Rgb(v) | Pix::Rgba(v) => v,
+        }
+    }
+
+    /// Widen to opaque RGBA (alpha = 255) for the thumbnail cache / egui.
+    fn into_rgba(self) -> Vec<u8> {
+        match self {
+            Pix::Rgba(v) => v,
+            Pix::Rgb(v) => {
+                let mut out = Vec::with_capacity(v.len() / 3 * 4);
+                for c in v.chunks_exact(3) {
+                    out.extend_from_slice(&[c[0], c[1], c[2], 255]);
+                }
+                out
+            }
+        }
+    }
+}
+
+/// Result of the decode pipeline (shared by full previews and thumbnails).
 struct RawDecoded {
     orig_width: u32,
     orig_height: u32,
     width: u32,
     height: u32,
     gpu_rot: u8,
-    pixels: Vec<u8>,
+    pixels: Pix,
 }
 
 /// Read EXIF orientation tag (1..=8) from the file header. Only the first
@@ -65,10 +115,11 @@ fn read_exif_orientation_file(path: &Path) -> u32 {
     read_exif_orientation_header(&header)
 }
 
-/// Fast SIMD JPEG decode using zune-jpeg (used for embedded RAW previews and
-/// as a fallback when the WIC path declines a file).
+/// Fast SIMD JPEG decode using zune-jpeg (used for embedded RAW previews,
+/// EXIF thumbnails and as a fallback when the WIC path declines a file).
+/// Outputs RGB (JPEG never has alpha).
 fn decode_jpeg_fast(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
-    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
+    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
     let mut decoder = JpegDecoder::new_with_options(bytes, options);
     let pixels = decoder.decode().map_err(|e| format!("zune-jpeg: {:?}", e))?;
     let info = decoder.info().ok_or_else(|| "Missing JPEG info".to_string())?;
@@ -147,105 +198,138 @@ fn extract_largest_embedded_jpeg(bytes: &[u8]) -> Option<&[u8]> {
     best
 }
 
-/// Apply EXIF orientation transform directly on RGBA8 buffer (rare/mirrored
-/// cases that can't be expressed as a GPU rotation: 2, 4, 5, 7).
-fn apply_orientation(mut w: u32, mut h: u32, pixels: Vec<u8>, orientation: u32) -> (u32, u32, Vec<u8>) {
+/// Apply EXIF orientation transform on an RGB or RGBA buffer (mirrored cases
+/// 2/4/5/7 and the baked-rotation helper; pure rotations stay on the GPU).
+fn apply_orientation(w: u32, h: u32, pixels: Pix, orientation: u32) -> (u32, u32, Pix) {
+    let bpp = pixels.bpp();
+    let is_rgb = matches!(pixels, Pix::Rgb(_));
     let uw = w as usize;
     let uh = h as usize;
+    let src = pixels.bytes();
+    let mut out = vec![0u8; src.len()];
+    let mut swap = false;
+
+    let copy = |src_idx: usize, dst_idx: usize, out: &mut [u8]| {
+        let s = src_idx * bpp;
+        let d = dst_idx * bpp;
+        out[d..d + bpp].copy_from_slice(&src[s..s + bpp]);
+    };
+
     match orientation {
         2 => {
-            let mut out = vec![0u8; pixels.len()];
+            // Mirror horizontally.
             for y in 0..uh {
                 for x in 0..uw {
-                    let src = (y * uw + x) * 4;
-                    let dst = (y * uw + (uw - 1 - x)) * 4;
-                    out[dst..dst + 4].copy_from_slice(&pixels[src..src + 4]);
+                    copy(y * uw + x, y * uw + (uw - 1 - x), &mut out);
                 }
             }
-            (w, h, out)
         }
         3 => {
-            let mut out = vec![0u8; pixels.len()];
             for y in 0..uh {
                 for x in 0..uw {
-                    let src = (y * uw + x) * 4;
-                    let dst = ((uh - 1 - y) * uw + (uw - 1 - x)) * 4;
-                    out[dst..dst + 4].copy_from_slice(&pixels[src..src + 4]);
+                    copy(y * uw + x, (uh - 1 - y) * uw + (uw - 1 - x), &mut out);
                 }
             }
-            (w, h, out)
         }
         4 => {
             // Mirror vertically.
-            let mut out = vec![0u8; pixels.len()];
             for y in 0..uh {
-                let src_row = (uh - 1 - y) * uw;
-                let dst_row = y * uw;
                 for x in 0..uw {
-                    let src = (src_row + x) * 4;
-                    let dst = (dst_row + x) * 4;
-                    out[dst..dst + 4].copy_from_slice(&pixels[src..src + 4]);
+                    copy(y * uw + x, (uh - 1 - y) * uw + x, &mut out);
                 }
             }
-            (w, h, out)
         }
         5 => {
             // Transpose (mirror + rotate 270°): dims swap.
-            let mut out = vec![0u8; pixels.len()];
             for x in 0..uh {
-                // x = destination column (= source row)
                 for y in 0..uw {
-                    // y = destination row (= source column)
-                    let src = (x * uw + y) * 4;
-                    let dst = (y * uh + x) * 4;
-                    out[dst..dst + 4].copy_from_slice(&pixels[src..src + 4]);
+                    copy(x * uw + y, y * uh + x, &mut out);
                 }
             }
-            std::mem::swap(&mut w, &mut h);
-            (w, h, out)
+            swap = true;
         }
         6 => {
-            let mut out = vec![0u8; pixels.len()];
             for y in 0..uh {
                 for x in 0..uw {
-                    let src = (y * uw + x) * 4;
-                    let dst = (x * uh + (uh - 1 - y)) * 4;
-                    out[dst..dst + 4].copy_from_slice(&pixels[src..src + 4]);
+                    copy(y * uw + x, x * uh + (uh - 1 - y), &mut out);
                 }
             }
-            std::mem::swap(&mut w, &mut h);
-            (w, h, out)
+            swap = true;
         }
         7 => {
             // Transverse (mirror + rotate 90°): dims swap.
-            let mut out = vec![0u8; pixels.len()];
             for x in 0..uh {
                 for y in 0..uw {
-                    let src = ((uh - 1 - x) * uw + (uw - 1 - y)) * 4;
-                    let dst = (y * uh + x) * 4;
-                    out[dst..dst + 4].copy_from_slice(&pixels[src..src + 4]);
+                    copy((uh - 1 - x) * uw + (uw - 1 - y), y * uh + x, &mut out);
                 }
             }
-            std::mem::swap(&mut w, &mut h);
-            (w, h, out)
+            swap = true;
         }
         8 => {
-            let mut out = vec![0u8; pixels.len()];
             for y in 0..uh {
                 for x in 0..uw {
-                    let src = (y * uw + x) * 4;
-                    let dst = ((uw - 1 - x) * uh + y) * 4;
-                    out[dst..dst + 4].copy_from_slice(&pixels[src..src + 4]);
+                    copy(y * uw + x, (uw - 1 - x) * uh + y, &mut out);
                 }
             }
-            std::mem::swap(&mut w, &mut h);
-            (w, h, out)
+            swap = true;
         }
-        _ => (w, h, pixels),
+        _ => return (w, h, pixels),
+    }
+
+    let out_pix = if is_rgb { Pix::Rgb(out) } else { Pix::Rgba(out) };
+    if swap {
+        (h, w, out_pix)
+    } else {
+        (w, h, out_pix)
     }
 }
 
-/// SIMD-accelerated downscale using `fast_image_resize`.
+/// SIMD-accelerated downscale for RGB or RGBA buffers using `fast_image_resize`.
+/// A buffer already within `max_dim` is returned untouched (no copy).
+fn resize_pix_fast(
+    src_w: u32,
+    src_h: u32,
+    pixels: Pix,
+    max_dim: u32,
+    filter: FilterType,
+) -> (u32, u32, Pix) {
+    if src_w <= max_dim && src_h <= max_dim {
+        return (src_w, src_h, pixels);
+    }
+
+    let is_rgb = matches!(pixels, Pix::Rgb(_));
+    let pixel_type = if is_rgb { PixelType::U8x3 } else { PixelType::U8x4 };
+    let empty = || {
+        if is_rgb {
+            Pix::Rgb(Vec::new())
+        } else {
+            Pix::Rgba(Vec::new())
+        }
+    };
+
+    let scale = (max_dim as f32 / src_w as f32).min(max_dim as f32 / src_h as f32);
+    let dst_w = ((src_w as f32 * scale).round() as u32).max(1);
+    let dst_h = ((src_h as f32 * scale).round() as u32).max(1);
+
+    let Ok(src_img) = FirImage::from_vec_u8(src_w, src_h, pixels.into_bytes(), pixel_type) else {
+        return (src_w, src_h, empty());
+    };
+    let mut dst_img = FirImage::new(dst_w, dst_h, pixel_type);
+    let mut resizer = Resizer::new();
+    let opts = ResizeOptions::new().resize_alg(fast_image_resize::ResizeAlg::Convolution(filter));
+
+    if resizer.resize(&src_img, &mut dst_img, &opts).is_ok() {
+        let out = dst_img.into_vec();
+        let pix = if is_rgb { Pix::Rgb(out) } else { Pix::Rgba(out) };
+        (dst_w, dst_h, pix)
+    } else {
+        let out = src_img.into_vec();
+        (src_w, src_h, if is_rgb { Pix::Rgb(out) } else { Pix::Rgba(out) })
+    }
+}
+
+/// SIMD-accelerated RGBA downscale using `fast_image_resize`.
+#[allow(dead_code)]
 pub fn resize_rgba_fast(
     src_w: u32,
     src_h: u32,
@@ -253,37 +337,19 @@ pub fn resize_rgba_fast(
     max_dim: u32,
     filter: FilterType,
 ) -> (u32, u32, Vec<u8>) {
-    if src_w <= max_dim && src_h <= max_dim {
-        return (src_w, src_h, src_pixels);
-    }
-
-    let scale = (max_dim as f32 / src_w as f32).min(max_dim as f32 / src_h as f32);
-    let dst_w = ((src_w as f32 * scale).round() as u32).max(1);
-    let dst_h = ((src_h as f32 * scale).round() as u32).max(1);
-
-    let Ok(src_img) = FirImage::from_vec_u8(src_w, src_h, src_pixels, PixelType::U8x4) else {
-        return (src_w, src_h, Vec::new());
-    };
-    let mut dst_img = FirImage::new(dst_w, dst_h, PixelType::U8x4);
-    let mut resizer = Resizer::new();
-    let opts = ResizeOptions::new().resize_alg(fast_image_resize::ResizeAlg::Convolution(filter));
-
-    if resizer.resize(&src_img, &mut dst_img, &opts).is_ok() {
-        (dst_w, dst_h, dst_img.into_vec())
-    } else {
-        (src_w, src_h, src_img.into_vec())
-    }
+    let (w, h, pix) = resize_pix_fast(src_w, src_h, Pix::Rgba(src_pixels), max_dim, filter);
+    (w, h, pix.into_bytes())
 }
 
 /// Map a decoded buffer to its displayed geometry:
 /// - pure rotations (3/6/8) become `gpu_rot` (zero-copy draw-time rotation)
 /// - mirrors (2/4/5/7, rare) are baked into the (already small) buffer
-/// - `orig_*` keeps the native displayed size, used for 1:1 zoom even when
-///   the decoded buffer is a scaled JPEG rung (e.g. 2048 from a 4096 photo).
+/// - `orig_*` keeps the native displayed size, used for caption / 1:1 zoom
+///   even when the decoded buffer is a scaled rung (e.g. 2048 from a 4096 photo).
 fn orient_decoded(
     width: u32,
     height: u32,
-    pixels: Vec<u8>,
+    pixels: Pix,
     native_w: u32,
     native_h: u32,
     orientation: u32,
@@ -316,7 +382,7 @@ fn orient_decoded(
     }
 }
 
-fn bake_gpu_rotation(w: u32, h: u32, pixels: Vec<u8>, gpu_rot: u8) -> (u32, u32, Vec<u8>) {
+fn bake_gpu_rotation(w: u32, h: u32, pixels: Pix, gpu_rot: u8) -> (u32, u32, Pix) {
     if gpu_rot == 0 {
         return (w, h, pixels);
     }
@@ -328,14 +394,16 @@ fn bake_gpu_rotation(w: u32, h: u32, pixels: Vec<u8>, gpu_rot: u8) -> (u32, u32,
     apply_orientation(w, h, pixels, orientation)
 }
 
-/// Decode any supported still image to RGBA bytes bounded to `max_dim` on its
-/// longest edge (the shared pipeline behind previews and thumbnail fallbacks).
-fn decode_rgba(path: &Path, max_dim: u32) -> Result<RawDecoded, String> {
+/// Decode any supported still image to RGB/RGBA bytes bounded to `max_dim` on
+/// its longest edge (the shared pipeline behind previews and thumbnail
+/// fallbacks). `max_dim == u32::MAX` means "native resolution, no downscale".
+fn decode_pix(path: &Path, max_dim: u32) -> Result<RawDecoded, String> {
     // HEIF/HEIC/AVIF: Windows WIC codec (full frame; orientation not applied).
     if is_heif_extension(path) {
         let (w, h, px) = decode_via_wic(path)?;
-        let (fw, fh, px) = resize_rgba_fast(w, h, px, max_dim, FilterType::Bilinear);
-        return Ok(orient_decoded(fw, fh, px, w, h, 1));
+        let (fw, fh, pix) =
+            resize_pix_fast(w, h, Pix::Rgba(px), max_dim, FilterType::Bilinear);
+        return Ok(orient_decoded(fw, fh, pix, w, h, 1));
     }
 
     // JPEG: WIC DCT-scaled decode — produces only the needed rung's pixels
@@ -343,8 +411,14 @@ fn decode_rgba(path: &Path, max_dim: u32) -> Result<RawDecoded, String> {
     // ~2.6x faster for thumbnail fallbacks, with a fraction of the peak RAM.
     if is_jpeg_extension(path) {
         if let Ok(s) = decode_jpeg_scaled_wic(path, max_dim) {
-            let (fw, fh, px) = if s.width.max(s.height) > max_dim {
-                resize_rgba_fast(s.width, s.height, s.pixels, max_dim, FilterType::Bilinear)
+            // The codec returns the smallest DCT rung at or above the request.
+            // Only resample when that rung is more than 25% over target (e.g.
+            // 4096 for a 2560 request → 2048 is chosen inside WIC already, or
+            // a 4096 rung on a 4K display is kept as-is: native sharpness, no
+            // extra full-size resize pass).
+            let long = s.width.max(s.height);
+            let (fw, fh, pix) = if long > max_dim.saturating_mul(5) / 4 {
+                resize_pix_fast(s.width, s.height, s.pixels, max_dim, FilterType::Bilinear)
             } else {
                 (s.width, s.height, s.pixels)
             };
@@ -352,7 +426,7 @@ fn decode_rgba(path: &Path, max_dim: u32) -> Result<RawDecoded, String> {
             return Ok(orient_decoded(
                 fw,
                 fh,
-                px,
+                pix,
                 s.native_w,
                 s.native_h,
                 orientation,
@@ -366,47 +440,54 @@ fn decode_rgba(path: &Path, max_dim: u32) -> Result<RawDecoded, String> {
     if is_raw_extension(path) {
         let bytes = std::fs::read(path).map_err(|e| format!("Read failed: {}", e))?;
         let orientation = read_exif_orientation_header(&bytes);
-        let (w, h, px) = if let Some(jpeg) = extract_largest_embedded_jpeg(&bytes) {
-            decode_jpeg_fast(jpeg).or_else(|_| decode_with_image_crate(jpeg))?
+        let (w, h, pix) = if let Some(jpeg) = extract_largest_embedded_jpeg(&bytes) {
+            decode_jpeg_fast(jpeg)
+                .map(|(w, h, px)| (w, h, Pix::Rgb(px)))
+                .or_else(|_| decode_with_image_crate(jpeg))?
         } else {
             decode_with_image_crate(&bytes)?
         };
         drop(bytes);
-        let (fw, fh, px) = resize_rgba_fast(w, h, px, max_dim, FilterType::Bilinear);
-        return Ok(orient_decoded(fw, fh, px, w, h, orientation));
+        let (fw, fh, pix) = resize_pix_fast(w, h, pix, max_dim, FilterType::Bilinear);
+        return Ok(orient_decoded(fw, fh, pix, w, h, orientation));
     }
 
     // Everything else (PNG, WebP, BMP, GIF, TIFF, …) and the JPEG fallback:
     // stream from the file through the `image` crate (no whole-file byte Vec).
     let orientation = read_exif_orientation_file(path);
-    if let Ok((w, h, px)) = decode_with_image_crate_path(path) {
-        let (fw, fh, px) = resize_rgba_fast(w, h, px, max_dim, FilterType::Bilinear);
-        return Ok(orient_decoded(fw, fh, px, w, h, orientation));
+    if let Ok((w, h, pix)) = decode_with_image_crate_path(path) {
+        let (fw, fh, pix) = resize_pix_fast(w, h, pix, max_dim, FilterType::Bilinear);
+        return Ok(orient_decoded(fw, fh, pix, w, h, orientation));
     }
 
     // Last resort: whole-file read (rare/unsupported container with an
     // embedded JPEG preview).
     let bytes = std::fs::read(path).map_err(|e| format!("Read failed: {}", e))?;
     let orientation = read_exif_orientation_header(&bytes);
-    let (w, h, px) = if is_jpeg_extension(path) {
-        decode_jpeg_fast(&bytes).or_else(|_| decode_with_image_crate(&bytes))?
+    let (w, h, pix) = if is_jpeg_extension(path) {
+        decode_jpeg_fast(&bytes)
+            .map(|(w, h, px)| (w, h, Pix::Rgb(px)))
+            .or_else(|_| decode_with_image_crate(&bytes))?
     } else {
         decode_with_image_crate(&bytes).or_else(|_| {
             extract_largest_embedded_jpeg(&bytes)
                 .ok_or_else(|| "Unsupported image format (no embedded preview found)".to_string())
-                .and_then(decode_jpeg_fast)
+                .and_then(|jpeg| {
+                    decode_jpeg_fast(jpeg).map(|(w, h, px)| (w, h, Pix::Rgb(px)))
+                })
         })?
     };
     drop(bytes);
-    let (fw, fh, px) = resize_rgba_fast(w, h, px, max_dim, FilterType::Bilinear);
-    Ok(orient_decoded(fw, fh, px, w, h, orientation))
+    let (fw, fh, pix) = resize_pix_fast(w, h, pix, max_dim, FilterType::Bilinear);
+    Ok(orient_decoded(fw, fh, pix, w, h, orientation))
 }
 
 /// Ultra-fast thumbnail decoder for the bottom filmstrip panel.
 /// Reads ONLY the first 256 KB for JPEG/RAW to extract the embedded EXIF
 /// thumbnail (0.5 ms per 50 MB photo!). When no embedded preview exists it
-/// uses the WIC scaled-decode path, which yields a small DCT rung directly
-/// instead of decoding the full frame.
+/// falls back to `decode_pix`, which for JPEG uses the WIC scaled-decode path
+/// (yielding a small DCT rung instead of the full frame).
+/// Returns opaque RGBA bytes.
 pub fn decode_thumbnail_fast(path: &Path, max_dim: u32) -> Option<(u32, u32, Vec<u8>)> {
     if is_jpeg_extension(path) || is_raw_extension(path) {
         if let Ok(file) = File::open(path) {
@@ -418,8 +499,10 @@ pub fn decode_thumbnail_fast(path: &Path, max_dim: u32) -> Option<(u32, u32, Vec
             if let Some(thumb_jpeg) = extract_exif_thumb_from_header(&header) {
                 if let Ok((w, h, px)) = decode_jpeg_fast(thumb_jpeg) {
                     drop(header);
-                    let (ow, oh, px) = apply_orientation(w, h, px, orientation);
-                    let (fw, fh, out) = resize_rgba_fast(ow, oh, px, max_dim, FilterType::Bilinear);
+                    let (ow, oh, pix) = apply_orientation(w, h, Pix::Rgb(px), orientation);
+                    let (fw, fh, pix) =
+                        resize_pix_fast(ow, oh, pix, max_dim, FilterType::Bilinear);
+                    let out = pix.into_rgba();
                     if !out.is_empty() {
                         return Some((fw, fh, out));
                     }
@@ -428,25 +511,29 @@ pub fn decode_thumbnail_fast(path: &Path, max_dim: u32) -> Option<(u32, u32, Vec
         }
     }
 
-    let raw = decode_rgba(path, max_dim).ok()?;
+    let raw = decode_pix(path, max_dim).ok()?;
     if raw.pixels.is_empty() {
         return None;
     }
     // Filmstrip thumbnails are drawn upright, so bake any pending GPU rotation.
-    Some(bake_gpu_rotation(raw.width, raw.height, raw.pixels, raw.gpu_rot))
+    let (w, h, pix) = bake_gpu_rotation(raw.width, raw.height, raw.pixels, raw.gpu_rot);
+    Some((w, h, pix.into_rgba()))
 }
 
-/// Decode an image file to a ready-to-upload `DecodedImage`, bounded to
-/// `max_dim` on the longest edge. Compressed bytes are never held in memory
-/// for JPEG (WIC path) or common formats (streamed `image` path).
-pub fn decode_image_file(path: &Path, max_dim: u32) -> Result<DecodedImage, String> {
-    let raw = decode_rgba(path, max_dim)?;
-    let mut pixels = Vec::with_capacity(raw.pixels.len() / 4);
-    for c in raw.pixels.chunks_exact(4) {
-        pixels.push(Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]));
-    }
-    drop(raw.pixels);
-    Ok(DecodedImage {
+/// Convert the intermediate pixels into the final `ColorImage` — the only
+/// place RGBA/RGB bytes become `Color32` (single pass, no extra RGBA copy).
+fn finalize_decoded(raw: RawDecoded) -> DecodedImage {
+    let pixels: Vec<Color32> = match raw.pixels {
+        Pix::Rgb(bytes) => bytes
+            .chunks_exact(3)
+            .map(|c| Color32::from_rgb(c[0], c[1], c[2]))
+            .collect(),
+        Pix::Rgba(bytes) => bytes
+            .chunks_exact(4)
+            .map(|c| Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]))
+            .collect(),
+    };
+    DecodedImage {
         orig_width: raw.orig_width,
         orig_height: raw.orig_height,
         gpu_rot: raw.gpu_rot,
@@ -454,10 +541,33 @@ pub fn decode_image_file(path: &Path, max_dim: u32) -> Result<DecodedImage, Stri
             size: [raw.width as usize, raw.height as usize],
             pixels,
         }),
-    })
+    }
 }
 
-fn decode_with_image_crate_path(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
+/// Decode an image file to a ready-to-upload `DecodedImage`, bounded to
+/// `max_dim` on the longest edge (`u32::MAX` = native resolution). Compressed
+/// bytes are never held in memory for JPEG (WIC path) or common formats
+/// (streamed `image` path).
+pub fn decode_image_file(path: &Path, max_dim: u32) -> Result<DecodedImage, String> {
+    decode_pix(path, max_dim).map(finalize_decoded)
+}
+
+/// Convert a decoded `image` crate frame to RGB when opaque (zero-copy for
+/// RGB8 sources) or RGBA when the source carries alpha.
+fn dynamic_to_pix(dyn_img: image::DynamicImage) -> (u32, u32, Pix) {
+    let has_alpha = dyn_img.color().has_alpha();
+    if has_alpha {
+        let rgba = dyn_img.into_rgba8();
+        let (w, h) = (rgba.width(), rgba.height());
+        (w, h, Pix::Rgba(rgba.into_raw()))
+    } else {
+        let rgb = dyn_img.into_rgb8();
+        let (w, h) = (rgb.width(), rgb.height());
+        (w, h, Pix::Rgb(rgb.into_raw()))
+    }
+}
+
+fn decode_with_image_crate_path(path: &Path) -> Result<(u32, u32, Pix), String> {
     let reader = image::ImageReader::open(path)
         .map_err(|e| format!("Open failed: {}", e))?
         .with_guessed_format()
@@ -465,19 +575,17 @@ fn decode_with_image_crate_path(path: &Path) -> Result<(u32, u32, Vec<u8>), Stri
     let dyn_img = reader
         .decode()
         .map_err(|e| format!("Decode failed: {}", e))?;
-    let rgba = dyn_img.to_rgba8();
-    Ok((rgba.width(), rgba.height(), rgba.into_raw()))
+    Ok(dynamic_to_pix(dyn_img))
 }
 
-fn decode_with_image_crate(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+fn decode_with_image_crate(bytes: &[u8]) -> Result<(u32, u32, Pix), String> {
     let reader = BufReader::new(Cursor::new(bytes));
     let dyn_img = image::ImageReader::new(reader)
         .with_guessed_format()
         .map_err(|e| format!("Format guess failed: {}", e))?
         .decode()
         .map_err(|e| format!("Decode failed: {}", e))?;
-    let rgba = dyn_img.to_rgba8();
-    Ok((rgba.width(), rgba.height(), rgba.into_raw()))
+    Ok(dynamic_to_pix(dyn_img))
 }
 
 #[cfg(test)]
@@ -493,6 +601,17 @@ mod tests {
         (240, 210, 30),  // Y
     ];
     const QLETTERS: [char; 4] = ['R', 'G', 'B', 'Y'];
+
+    fn quad_index(x: u32, y: u32, w: u32, h: u32) -> usize {
+        (if y >= h / 2 { 2 } else { 0 }) + (if x >= w / 2 { 1 } else { 0 })
+    }
+
+    fn make_quad_rgb(w: u32, h: u32) -> image::RgbImage {
+        image::RgbImage::from_fn(w, h, |x, y| {
+            let (r, g, b) = QCOLORS[quad_index(x, y, w, h)];
+            image::Rgb([r, g, b])
+        })
+    }
 
     fn exif_app1(orientation: u16) -> Vec<u8> {
         // Minimal little-endian TIFF with a single IFD0 Orientation entry.
@@ -516,11 +635,7 @@ mod tests {
     }
 
     fn make_quad_jpeg(w: u32, h: u32, orientation: u16) -> Vec<u8> {
-        let rgb = image::RgbImage::from_fn(w, h, |x, y| {
-            let idx = (if y >= h / 2 { 2 } else { 0 }) + (if x >= w / 2 { 1 } else { 0 });
-            let (r, g, b) = QCOLORS[idx];
-            image::Rgb([r, g, b])
-        });
+        let rgb = make_quad_rgb(w, h);
         let mut jpeg = Vec::new();
         let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95);
         enc.encode(rgb.as_raw(), w, h, image::ExtendedColorType::Rgb8)
@@ -532,14 +647,19 @@ mod tests {
         out
     }
 
-    fn temp_file(name: &str, bytes: &[u8]) -> PathBuf {
+    fn temp_file_with_ext(name: &str, ext: &str, bytes: &[u8]) -> PathBuf {
         let p = std::env::temp_dir().join(format!(
-            "photust_test_{}_{}.jpg",
+            "photust_test_{}_{}.{}",
             std::process::id(),
-            name
+            name,
+            ext
         ));
         std::fs::write(&p, bytes).unwrap();
         p
+    }
+
+    fn temp_file(name: &str, bytes: &[u8]) -> PathBuf {
+        temp_file_with_ext(name, "jpg", bytes)
     }
 
     /// Apply `gpu_rot` (quarter-turns clockwise) to the stored pixels, giving
@@ -658,6 +778,10 @@ mod tests {
             s.width,
             s.height
         );
+        assert!(
+            matches!(s.pixels, Pix::Rgb(_)),
+            "WIC JPEG rung should be RGB, not RGBA"
+        );
 
         let img = decode_image_file(&path, 512).unwrap();
         let (dw, dh, px) = displayed(&img);
@@ -665,6 +789,22 @@ mod tests {
         assert_eq!(quadrants(dw, dh, &px), "RGBY");
         // orig_* keeps the true source dimensions for caption / 1:1 zoom.
         assert_eq!((img.orig_width, img.orig_height), (1024, 768));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn native_resolution_request_keeps_full_frame() {
+        // `u32::MAX` is what the lazily-triggered "full resolution on zoom"
+        // request uses: no downscale, native pixels, same displayed numbers.
+        let jpeg = make_quad_jpeg(1024, 768, 6);
+        let path = temp_file("native_o6", &jpeg);
+        let img = decode_image_file(&path, u32::MAX).unwrap();
+        assert_eq!(img.image.size, [1024, 768]);
+        assert_eq!(img.gpu_rot, 1);
+        assert_eq!((img.orig_width, img.orig_height), (768, 1024));
+        let (dw, dh, px) = displayed(&img);
+        assert_eq!((dw, dh), (768, 1024));
+        assert_eq!(quadrants(dw, dh, &px), "BRYG");
         let _ = std::fs::remove_file(&path);
     }
 
@@ -682,5 +822,105 @@ mod tests {
             .collect();
         assert_eq!(quadrants(w as usize, h as usize, &colors), "BRYG");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn rgb_and_rgba_intermediates_orient_upright() {
+        // Mirrors/rotations are applied to RGB and RGBA intermediates by the
+        // same code; verify all 8 orientations for both layouts.
+        let (w, h) = (64u32, 48u32);
+        for o in 1..=8u32 {
+            for with_alpha in [false, true] {
+                let mut bytes = Vec::new();
+                for y in 0..h {
+                    for x in 0..w {
+                        let (r, g, b) = QCOLORS[quad_index(x, y, w, h)];
+                        if with_alpha {
+                            bytes.extend_from_slice(&[r, g, b, 255]);
+                        } else {
+                            bytes.extend_from_slice(&[r, g, b]);
+                        }
+                    }
+                }
+                let pix = if with_alpha { Pix::Rgba(bytes) } else { Pix::Rgb(bytes) };
+                let img = finalize_decoded(orient_decoded(w, h, pix, w, h, o));
+                let (dw, dh, px) = displayed(&img);
+                assert_eq!(
+                    quadrants(dw, dh, &px),
+                    expected(o),
+                    "orientation {o} alpha={with_alpha}"
+                );
+                let (ew, eh) = if o >= 5 { (h as usize, w as usize) } else { (w as usize, h as usize) };
+                assert_eq!((dw, dh), (ew, eh), "orientation {o} alpha={with_alpha} dims");
+                assert_eq!((img.orig_width, img.orig_height), (ew as u32, eh as u32));
+            }
+        }
+    }
+
+    #[test]
+    fn streamed_rgb_png_path_decodes_scales_and_thumbnails() {
+        // Non-JPEG opaque formats stay RGB through resize and become Color32
+        // in one pass; also exercises the thumbnails fallback for non-JPEG.
+        use image::ImageEncoder;
+        let rgb = make_quad_rgb(1024, 768);
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(rgb.as_raw(), 1024, 768, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        let path = temp_file_with_ext("rgb_1024", "png", &png);
+
+        let img = decode_image_file(&path, 512).unwrap();
+        let (dw, dh, px) = displayed(&img);
+        assert!(dw.max(dh) <= 512 && dw.max(dh) >= 200, "dims {dw}x{dh}");
+        assert_eq!(quadrants(dw, dh, &px), "RGBY");
+        assert_eq!((img.orig_width, img.orig_height), (1024, 768));
+
+        let (tw, th, tp) = decode_thumbnail_fast(&path, 96).expect("png thumbnail");
+        assert!(tw <= 96 && th <= 96, "thumb {tw}x{th}");
+        assert_eq!(tp.len(), (tw * th * 4) as usize);
+        let colors: Vec<egui::Color32> = tp
+            .chunks_exact(4)
+            .map(|c| egui::Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]))
+            .collect();
+        assert_eq!(quadrants(tw as usize, th as usize, &colors), "RGBY");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn alpha_png_keeps_transparency() {
+        // Sources with alpha keep the RGBA intermediate and premultiply once.
+        let (w, h) = (64u32, 32u32);
+        let rgba = image::RgbaImage::from_fn(w, h, |x, _| {
+            if x < w / 2 {
+                image::Rgba([220, 30, 30, 255])
+            } else {
+                image::Rgba([220, 30, 30, 0])
+            }
+        });
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(rgba)
+            .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let path = temp_file_with_ext("alpha", "png", &png);
+        let img = decode_image_file(&path, 2560).unwrap();
+        assert_eq!(img.image.size, [w as usize, h as usize]);
+        let row = (h as usize / 2) * w as usize;
+        let left = img.image.pixels[row + 8];
+        let right = img.image.pixels[row + w as usize - 8];
+        assert_eq!((left.r(), left.g(), left.b(), left.a()), (220, 30, 30, 255));
+        assert_eq!(right.a(), 0, "transparent half must stay transparent");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn zune_rgb_fallback_is_rgb_and_finalizes() {
+        // The pure-Rust fallback decodes RGB (3 bytes/px), not RGBA.
+        let jpeg = make_quad_jpeg(320, 240, 1);
+        let (w, h, px) = decode_jpeg_fast(&jpeg).unwrap();
+        assert_eq!((w, h, px.len()), (320, 240, 320 * 240 * 3));
+        let img = finalize_decoded(orient_decoded(w, h, Pix::Rgb(px), w, h, 1));
+        let (dw, dh, dpx) = displayed(&img);
+        assert_eq!((dw, dh), (320, 240));
+        assert_eq!(quadrants(dw, dh, &dpx), "RGBY");
     }
 }

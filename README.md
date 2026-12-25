@@ -109,8 +109,24 @@ Requires a stable Rust toolchain (`rustup`). The release binary embeds the icon
 - Thumbnails use embedded EXIF previews when present, an on-disk cache otherwise
   (bounded), and only the filmstrip's visible thumbnails are decoded.
 - **Folder scanning runs on a worker thread**, so the first frame is immediate even for
-  huge or slow folders. Returning focus to the app refreshes the folder listing (new or
-  removed files show up, the current photo stays anchored by path).
+  huge or slow folders. A built-in watcher (`FindFirstChangeNotificationW`) refreshes the
+  list live — even while the window stays focused — and regaining focus still rescans as
+  a fallback; the current photo stays anchored by path.
+- EXIF orientation is applied **after** downscaling (and pure rotations are done by the
+  GPU at draw time) — portrait phone photos avoid a second full-size pixel copy.
+- **Adaptive preview resolution**: the preview budget follows the screen's physical
+  longest edge (2560–3840 px): 1080p/1440p keep the fast 2048 rung, 4K keeps the native
+  4096 rung for 12 MP photos. Zooming past the decoded rung lazily re-decodes at native
+  resolution in place, so zoom/pan is untouched.
+- Opaque non-JPEG paths (PNG/WebP/BMP/GIF/TIFF, RAW embedded previews, zune fallback)
+  keep a 3-byte RGB intermediate through orientation and SIMD resize, widening only when
+  written to the final texture — no full-size RGBA intermediate. Alpha images keep RGBA.
+- Thumbnails use embedded EXIF previews when present, an on-disk cache otherwise
+  (bounded), and only the filmstrip's visible thumbnails are decoded.
+- Video frames are handed off without copying (`Color32` buffer swap returned to libVLC
+  after upload) and the upload buffer is reused frame to frame.
+- A background update check (WinHTTP, silent on failure) shows a small "Update vX" hint
+  when `main` carries a newer version; clicking opens the releases page.
 - At most two full-size frames are kept in RAM. No full-resolution neighbour prefetch.
 - The version is shown bottom-left, so it's obvious which build is running.
 
@@ -126,6 +142,8 @@ src/
   decoder.rs                 JPEG/HEIF/RAW decode pipelines, EXIF orientation, resize
   wic.rs                     Windows WIC: DCT-scaled JPEG + HEIF/HEIC/AVIF
   scanner.rs                 async folder scanning, natural sort, format classification
+  watcher.rs                 live folder change notifications (Win32)
+  update.rs                  background version check (WinHTTP)
   video.rs                   optional libVLC playback (system or bundled VLC)
   win_blur.rs                Picasa-style darkened desktop backdrop
 assets/                      icon + Windows resource file

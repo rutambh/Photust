@@ -5,7 +5,9 @@ mod cache;
 mod decoder;
 mod platform;
 mod scanner;
+mod update;
 mod video;
+mod watcher;
 mod wic;
 mod win_blur;
 

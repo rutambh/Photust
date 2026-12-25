@@ -247,6 +247,29 @@ impl MediaCache {
         });
     }
 
+    /// Re-decode `index` at its native resolution (lazy full-res on zoom).
+    /// Used when the screen-space preview is upscaled past the decoded rung:
+    /// the worker replaces the cached preview frame in place under the same
+    /// index, so pan/zoom state is untouched when the result arrives.
+    pub fn request_native(&mut self, index: usize, entry: &MediaEntry) {
+        if entry.kind != MediaKind::Image {
+            return;
+        }
+        self.full_queue.wanted_index.store(index, Ordering::Release);
+        self.full_queue.set_current(FullJob {
+            index,
+            path: entry.path.clone(),
+            max_dim: u32::MAX,
+        });
+    }
+
+    /// Adaptive preview budget: longest edge in physical screen pixels
+    /// (clamped by the caller). Takes effect for subsequent decodes; frames
+    /// already in the LRU keep their current resolution.
+    pub fn set_max_dim(&mut self, dim: u32) {
+        self.max_tex_dim = dim;
+    }
+
     /// Notify decoder that user switched to a video so stale image decodes stop immediately.
     pub fn clear_wanted_image(&self) {
         self.full_queue.clear();

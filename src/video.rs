@@ -13,6 +13,7 @@ use std::sync::{
 };
 
 use crossbeam_channel::{bounded, Receiver};
+use egui::Color32;
 use libloading::Library;
 
 const VIDEO_MAX_W: u32 = 960;
@@ -39,14 +40,33 @@ type libvlc_video_display_cb = unsafe extern "C" fn(opaque: *mut c_void, picture
 struct SharedFrame {
     width: u32,
     height: u32,
-    buffer: Mutex<Vec<u8>>,
+    /// Rotating buffers: `front` is what libvlc writes into (under its lock),
+    /// `spare` are recycled upload buffers. Swapping `front` with a spare in
+    /// `take_frame` hands the filled frame to the UI without copying megabytes.
+    buffers: Mutex<FrameBuffers>,
     dirty: AtomicBool,
 }
 
+struct FrameBuffers {
+    front: Vec<Color32>,
+    spare: Vec<Vec<Color32>>,
+}
+
+impl FrameBuffers {
+    fn frame_len(&self) -> usize {
+        self.front.len()
+    }
+}
+
+// VLC hands us RGBA bytes; `Color32` is `#[repr(transparent)]` over
+// `[u8; 4]` in premultiplied RGBA, which equals RGBA when alpha is 255
+// (video has no alpha), so the same buffer can be uploaded as-is.
+const _: () = assert!(std::mem::size_of::<Color32>() == 4);
+
 unsafe extern "C" fn vlc_lock_cb(opaque: *mut c_void, planes: *mut *mut c_void) -> *mut c_void {
     let shared = &*(opaque as *const SharedFrame);
-    let mut guard = shared.buffer.lock().unwrap();
-    *planes = guard.as_mut_ptr() as *mut c_void;
+    let mut guard = shared.buffers.lock().unwrap();
+    *planes = guard.front.as_mut_ptr() as *mut c_void;
     let boxed = Box::new(guard);
     Box::into_raw(boxed) as *mut c_void
 }
@@ -57,8 +77,8 @@ unsafe extern "C" fn vlc_unlock_cb(
     _planes: *const *mut c_void,
 ) {
     if !picture.is_null() {
-        let _guard: Box<std::sync::MutexGuard<'_, Vec<u8>>> =
-            Box::from_raw(picture as *mut std::sync::MutexGuard<'_, Vec<u8>>);
+        let _guard: Box<std::sync::MutexGuard<'_, FrameBuffers>> =
+            Box::from_raw(picture as *mut std::sync::MutexGuard<'_, FrameBuffers>);
         drop(_guard);
     }
     let shared = &*(opaque as *const SharedFrame);
@@ -236,10 +256,14 @@ impl VideoPlayer {
             let _ = tx.send(VlcApi::try_load());
         });
 
+        let frame_len = (VIDEO_MAX_W * VIDEO_MAX_H) as usize;
         let shared = Arc::new(SharedFrame {
             width: VIDEO_MAX_W,
             height: VIDEO_MAX_H,
-            buffer: Mutex::new(vec![0u8; (VIDEO_MAX_W * VIDEO_MAX_H * 4) as usize]),
+            buffers: Mutex::new(FrameBuffers {
+                front: vec![Color32::TRANSPARENT; frame_len],
+                spare: Vec::new(),
+            }),
             dirty: AtomicBool::new(false),
         });
 
@@ -406,7 +430,11 @@ impl VideoPlayer {
         }
     }
 
-    pub fn take_frame(&mut self) -> Option<(u32, u32, Vec<u8>)> {
+    /// Take the newest frame without copying it: the filled buffer is swapped
+    /// with a recycled (or fresh) one that libvlc keeps writing into. Hand the
+    /// old pixel buffer back through `recycle_frame` after uploading so the
+    /// steady state does zero allocations and zero copies.
+    pub fn take_frame(&mut self) -> Option<(u32, u32, Vec<Color32>)> {
         if !self.started || self.player.is_null() {
             return None;
         }
@@ -417,12 +445,29 @@ impl VideoPlayer {
             }
         }
         if self.shared.dirty.swap(false, Ordering::AcqRel) {
-            let guard = self.shared.buffer.lock().unwrap();
-            let copy = guard.clone();
+            let mut guard = self.shared.buffers.lock().unwrap();
+            let len = guard.frame_len();
+            let spare = guard
+                .spare
+                .pop()
+                .unwrap_or_else(|| vec![Color32::TRANSPARENT; len]);
+            let filled = std::mem::replace(&mut guard.front, spare);
             drop(guard);
-            return Some((self.shared.width, self.shared.height, copy));
+            return Some((self.shared.width, self.shared.height, filled));
         }
         None
+    }
+
+    /// Return an uploaded frame buffer to the player for reuse by libvlc.
+    pub fn recycle_frame(&self, pixels: Vec<Color32>) {
+        let Ok(mut guard) = self.shared.buffers.lock() else {
+            return;
+        };
+        let len = guard.frame_len();
+        // Keep a small pool so a frame still held by egui never stalls VLC.
+        if pixels.len() == len && guard.spare.len() < 3 {
+            guard.spare.push(pixels);
+        }
     }
 
     pub fn position(&self) -> f32 {

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::num::NonZeroIsize;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui::{
@@ -15,7 +16,9 @@ use raw_window_handle::{
 use crate::cache::MediaCache;
 use crate::decoder::DecodedImage;
 use crate::scanner::{format_bytes, MediaEntry, MediaKind, ScanResult, ScanService};
+use crate::update::UpdateChecker;
 use crate::video::{format_time_ms, VideoPlayer};
+use crate::watcher::FolderWatcher;
 
 const MIN_ZOOM: f32 = 0.15;
 const MAX_ZOOM: f32 = 16.0;
@@ -52,6 +55,9 @@ pub struct PhotustApp {
     /// applied by rotating the draw mesh instead of a CPU copy in the decoder.
     current_gpu_rot: u8,
     current_img_size: (u32, u32),
+    /// Set once a native-resolution re-decode was requested for the current
+    /// photo (zoom past the decoded rung) so it isn't queued every frame.
+    fullres_requested: bool,
     current_load_err: Option<String>,
     loading_index: Option<usize>,
     /// Transient user-visible message (e.g. a failed Delete). Rendered as an
@@ -69,6 +75,9 @@ pub struct PhotustApp {
     // Video player (autoplays on open & arrow navigation; Space pauses/resumes)
     video: VideoPlayer,
     video_tex: Option<TextureHandle>,
+    /// The `Arc<ColorImage>` last handed to egui for the video texture; kept so
+    /// its pixel Vec can be reused in place once egui releases the old frame.
+    video_img: Option<Arc<ColorImage>>,
 
     // View transform
     zoom: f32,
@@ -80,7 +89,7 @@ pub struct PhotustApp {
     show_filmstrip: bool,
     hwnd_raw: isize,
 
-    // Async folder scanning + focus refresh
+    // Async folder scanning + live watcher + focus refresh
     scan: ScanService,
     scan_generation: u64,
     scanning: bool,
@@ -89,6 +98,14 @@ pub struct PhotustApp {
     folder_path: Option<PathBuf>,
     was_focused: bool,
     last_folder_change: Instant,
+    watcher: FolderWatcher,
+    /// A filesystem change was reported and still needs a refresh scan (kept
+    /// true while a scan is already in flight so events are never lost).
+    watch_dirty: bool,
+
+    // Background update check (GitHub manifest, silently ignored on failure)
+    updates: UpdateChecker,
+    update_available: Option<String>,
 }
 
 impl PhotustApp {
@@ -99,11 +116,15 @@ impl PhotustApp {
         let mut app = Self {
             entries: Vec::new(),
             current: 0,
-            // 2560px longest edge: crisp QHD sharpness, ~2.5x faster decode/upload, ~55% less RAM!
+            // Preview budget: adaptive to the screen's physical longest edge
+            // (2560..=3840, updated each frame in `update`); 2560 is the
+            // starting point so the first photo never needs a native 50 MB
+            // frame on an ordinary display.
             cache: MediaCache::new(2560),
             current_tex: None,
             current_gpu_rot: 0,
             current_img_size: (0, 0),
+            fullres_requested: false,
             current_load_err: None,
             loading_index: None,
             notice: None,
@@ -112,6 +133,7 @@ impl PhotustApp {
             thumb_tex: HashMap::new(),
             video: VideoPlayer::new(),
             video_tex: None,
+            video_img: None,
             zoom: 1.0,
             pan: Vec2::ZERO,
             rotation_steps: 0,
@@ -126,6 +148,10 @@ impl PhotustApp {
             folder_path: None,
             was_focused: false,
             last_folder_change: Instant::now(),
+            watcher: FolderWatcher::new(),
+            watch_dirty: false,
+            updates: UpdateChecker::new(),
+            update_available: None,
         };
 
         if let Some(target) = initial_target {
@@ -154,11 +180,20 @@ impl PhotustApp {
         self.video.stop();
         self.video.current_path = None;
         self.video_tex = None;
+        self.video_img = None;
+        // Watch the new folder for filesystem changes (live refresh while
+        // focused); unwatch when there is no folder to watch.
+        match &self.folder_path {
+            Some(folder) => self.watcher.watch(folder),
+            None => self.watcher.unwatch(),
+        }
+        self.watch_dirty = false;
         self.cache.clear_for_new_folder();
         self.thumb_tex.clear();
         self.current_tex = None;
         self.current_gpu_rot = 0;
         self.current_img_size = (0, 0);
+        self.fullres_requested = false;
         self.current_load_err = None;
         // Also reset here: an empty folder must not inherit a pending state
         // from the previous one (that kept the UI repainting every 16 ms).
@@ -230,6 +265,7 @@ impl PhotustApp {
             self.video.stop();
             self.video.current_path = None;
             self.video_tex = None;
+        self.video_img = None;
             self.current_tex = None;
             self.current_gpu_rot = 0;
             self.current_img_size = (0, 0);
@@ -257,6 +293,7 @@ impl PhotustApp {
                     self.current_tex = None;
                     self.current_gpu_rot = 0;
                     self.current_img_size = (0, 0);
+                    self.fullres_requested = false;
                     self.reset_view();
                     self.loading_index = Some(idx);
                     self.cache.request_current(idx, &entry);
@@ -270,6 +307,7 @@ impl PhotustApp {
                     {
                         self.video.stop();
                         self.video_tex = None;
+        self.video_img = None;
                         self.video.select_and_autoplay(&entry.path);
                     }
                     self.loading_index = None;
@@ -281,6 +319,7 @@ impl PhotustApp {
             self.current = self.current.min(self.entries.len() - 1);
             self.current_tex = None;
             self.video_tex = None;
+        self.video_img = None;
             self.load_current();
         }
     }
@@ -318,12 +357,14 @@ impl PhotustApp {
         let idx = self.current;
         let entry = self.entries[idx].clone();
         self.reset_view();
+        self.fullres_requested = false;
         self.current_load_err = None;
 
         match entry.kind {
             MediaKind::Image => {
                 self.video.stop();
                 self.video_tex = None;
+        self.video_img = None;
                 self.current_tex = None;
                 self.current_img_size = (0, 0);
                 self.loading_index = Some(idx);
@@ -335,6 +376,7 @@ impl PhotustApp {
                 self.loading_index = None;
                 self.current_tex = None;
                 self.video_tex = None;
+        self.video_img = None;
                 self.video.select_and_autoplay(&entry.path);
             }
         }
@@ -352,12 +394,14 @@ impl PhotustApp {
         self.current = next;
         let entry = self.entries[next].clone();
         self.reset_view();
+        self.fullres_requested = false;
         self.current_load_err = None;
 
         match entry.kind {
             MediaKind::Image => {
                 self.video.stop();
                 self.video_tex = None;
+        self.video_img = None;
                 if let Some(img) = self.cache.get_full(next) {
                     self.upload_current_texture(ctx, &img);
                     self.loading_index = None;
@@ -376,6 +420,7 @@ impl PhotustApp {
                 self.loading_index = None;
                 self.current_tex = None;
                 self.video_tex = None;
+        self.video_img = None;
                 self.video.select_and_autoplay(&entry.path);
             }
         }
@@ -422,8 +467,10 @@ impl PhotustApp {
         self.entries.remove(self.current);
         self.current_tex = None;
         self.video_tex = None;
+        self.video_img = None;
         self.current_gpu_rot = 0;
         self.current_img_size = (0, 0);
+        self.fullres_requested = false;
         self.current_load_err = None;
         self.loading_index = None;
 
@@ -563,18 +610,48 @@ impl PhotustApp {
             self.evict_far_thumbs();
         }
 
-        if let Some((vw, vh, rgba)) = self.video.take_frame() {
-            let color_img =
-                ColorImage::from_rgba_unmultiplied([vw as usize, vh as usize], &rgba);
+        if let Some((vw, vh, pixels)) = self.video.take_frame() {
+            // Zero-copy handoff: libvlc wrote straight into this `Color32`
+            // buffer, so no RGBA->premultiply conversion pass is needed.
+            // Reuse the previous `Arc<ColorImage>`'s pixel Vec once egui has
+            // dropped its reference (after the GPU upload) and give that old
+            // Vec back to libvlc — steady state has no allocation per frame.
+            let size = [vw as usize, vh as usize];
+            let mut pixels = Some(pixels);
+            let color_img = if let Some(mut arc) = self.video_img.take() {
+                if arc.size == size {
+                    if let Some(img) = Arc::get_mut(&mut arc) {
+                        let old = std::mem::replace(&mut img.pixels, pixels.take().unwrap());
+                        self.video.recycle_frame(old);
+                        arc
+                    } else {
+                        Arc::new(ColorImage {
+                            size,
+                            pixels: pixels.take().unwrap(),
+                        })
+                    }
+                } else {
+                    Arc::new(ColorImage {
+                        size,
+                        pixels: pixels.take().unwrap(),
+                    })
+                }
+            } else {
+                Arc::new(ColorImage {
+                    size,
+                    pixels: pixels.take().unwrap(),
+                })
+            };
             if let Some(ref mut tex) = self.video_tex {
-                tex.set(color_img, TextureOptions::LINEAR);
+                tex.set(color_img.clone(), TextureOptions::LINEAR);
             } else {
                 self.video_tex = Some(ctx.load_texture(
                     "video_frame",
-                    color_img,
+                    color_img.clone(),
                     TextureOptions::LINEAR,
                 ));
             }
+            self.video_img = Some(color_img);
         }
     }
 
@@ -728,19 +805,39 @@ impl eframe::App for PhotustApp {
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.capture_hwnd_once(frame);
+        let screen_rect = ctx.screen_rect();
 
-        // Refresh the folder list when the window regains focus (a stand-in
-        // for a live watcher: files added/removed in Explorer show up as soon
-        // as the user returns to Photust). Debounced after folder opens so the
-        // dialog-close focus bounce doesn't trigger a redundant scan.
+        // Adaptive preview budget: the current screen's longest edge in
+        // *physical* pixels, clamped to 2560..=3840. A 1080p or 1440p display
+        // keeps the fast 2048 rung (≈13 MB); a 4K display asks for 3840 and
+        // gets the native 4096 rung for 12 MP photos (sharp 1:1), while 5K/8K
+        // panels never push per-frame RAM past a 3840-wide buffer.
+        let phys_long = (screen_rect.width().max(screen_rect.height()) * ctx.pixels_per_point())
+            .round() as u32;
+        self.cache.set_max_dim(phys_long.clamp(2560, 3840));
+
+        self.poll_scan_results();
+        self.poll_background_results(ctx);
+
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
-        if focused
+        // Live folder watching: the watcher thread reports filesystem changes
+        // (already debounced ~350 ms). A single refresh scan runs once nothing
+        // else is scanning; events arriving mid-scan are kept in `watch_dirty`
+        // and picked up as soon as the current scan finishes. Regaining focus
+        // still triggers a scan as a fallback for network shares, which don't
+        // reliably deliver change notifications.
+        let any_watch_event = self.watcher.changed_rx.try_iter().count() > 0;
+        if any_watch_event {
+            self.watch_dirty = true;
+        }
+        let watched_change_ready = self.watch_dirty
+            && self.last_folder_change.elapsed() > Duration::from_millis(250);
+        let focus_refresh = focused
             && !self.was_focused
-            && !self.scanning
-            && !self.refresh_pending
-            && self.last_folder_change.elapsed() > Duration::from_millis(1500)
-        {
+            && self.last_folder_change.elapsed() > Duration::from_millis(1500);
+        if (watched_change_ready || focus_refresh) && !self.scanning && !self.refresh_pending {
             if let Some(folder) = self.folder_path.clone() {
+                self.watch_dirty = false;
                 self.scan_generation += 1;
                 self.scan_is_refresh = true;
                 self.refresh_pending = true;
@@ -749,9 +846,13 @@ impl eframe::App for PhotustApp {
         }
         self.was_focused = focused;
 
-        self.poll_scan_results();
-        self.poll_background_results(ctx);
+        // One-shot update check result (silently ignored when offline).
+        if self.update_available.is_none() {
+            self.update_available = self.updates.poll();
+        }
 
+        // Live folder refresh: when a refresh scan is due, wake the UI until
+        // its result/notice has been handled.
         if self.scanning || self.refresh_pending {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
@@ -766,7 +867,6 @@ impl eframe::App for PhotustApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
 
-        let screen_rect = ctx.screen_rect();
         // Compact Picasa bottom layout: caption (20px) + thin filmstrip (42px) + slim toolbar (36px)
         let bottom_reserve = if self.show_filmstrip && !self.entries.is_empty() {
             98.0
@@ -813,6 +913,7 @@ impl eframe::App for PhotustApp {
                 // Slim edge-to-edge filmstrip + classic Picasa vector toolbar
                 self.draw_bottom_chrome(ui, screen_rect, ctx);
                 self.draw_notices(ui, screen_rect, ctx);
+                self.draw_update_hint(ui, screen_rect);
 
                 // Small unobtrusive version tag (bottom-left): makes it
                 // obvious when a stale installed copy is being launched.
@@ -1024,8 +1125,79 @@ impl PhotustApp {
                     Color32::WHITE,
                 );
             }
+
+            // Lazy full-resolution decode: when the photo is drawn larger (in
+            // physical pixels) than the decoded buffer — zoomed in, 1:1, or a
+            // 2048 rung shown full-width on a small screen — ask once for the
+            // native-resolution frame. It replaces the cached preview in place,
+            // so zoom and pan stay exactly where they are.
+            if self.current_tex.is_some()
+                && !self.fullres_requested
+                && self.loading_index.is_none()
+            {
+                let shown_long_px = final_size.x.max(final_size.y) * ctx.pixels_per_point();
+                let have_long = disp_w.max(disp_h);
+                let orig_long = self.current_img_size.0.max(self.current_img_size.1);
+                if have_long + 1.0 < orig_long as f32
+                    && shown_long_px > have_long * 1.05
+                {
+                    self.fullres_requested = true;
+                    if let Some(entry) = self.entries.get(self.current) {
+                        self.cache.request_native(self.current, entry);
+                    }
+                }
+            }
         } else if self.current_load_err.is_none() {
             ctx.request_repaint();
+        }
+    }
+
+    /// Small top-right pill shown once the background check finds a newer
+    /// version on `main`; clicking opens the releases page in the browser.
+    fn draw_update_hint(&mut self, ui: &mut egui::Ui, screen_rect: Rect) {
+        let Some(ver) = self.update_available.clone() else {
+            return;
+        };
+        let text = format!("Update v{ver} — open releases");
+        let galley = ui.painter().layout_no_wrap(
+            text,
+            FontId::proportional(11.0),
+            Color32::from_rgb(215, 232, 255),
+        );
+        let pad = Vec2::new(9.0, 5.0);
+        let size = galley.size() + pad * 2.0;
+        // Sits left of the top-right close button, clear of the photo caption
+        // notices (top center) and the bottom chrome.
+        let rect = Rect::from_min_size(
+            Pos2::new(
+                (screen_rect.right() - 44.0 - size.x).max(screen_rect.left() + 8.0),
+                screen_rect.top() + 8.0,
+            ),
+            size,
+        );
+        let resp = ui.interact(rect, Id::new("update_hint"), Sense::click());
+        let bg = if resp.hovered() {
+            Color32::from_rgba_unmultiplied(46, 104, 190, 230)
+        } else {
+            Color32::from_rgba_unmultiplied(28, 62, 118, 215)
+        };
+        ui.painter().rect_filled(rect, Rounding::same(4.0), bg);
+        ui.painter().rect_stroke(
+            rect,
+            Rounding::same(4.0),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(150, 195, 255, 90)),
+        );
+        ui.painter()
+            .galley(rect.min + pad, galley, Color32::WHITE);
+        if resp.clicked() {
+            let _ = std::process::Command::new("cmd")
+                .args([
+                    "/c",
+                    "start",
+                    "",
+                    "https://github.com/rutambh/Photust/releases",
+                ])
+                .spawn();
         }
     }
 

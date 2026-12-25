@@ -12,6 +12,8 @@
 
 use std::path::Path;
 
+use crate::decoder::Pix;
+
 /// JPEG decoded through WIC's scaled-decode path.
 pub struct WicScaled {
     /// Native (stored-orientation) dimensions reported by the decoder.
@@ -20,7 +22,8 @@ pub struct WicScaled {
     /// Dimensions actually produced (a DCT rung at or near the request).
     pub width: u32,
     pub height: u32,
-    pub pixels: Vec<u8>, // RGBA8
+    /// RGB (24-bit codec output, the common case) or RGBA.
+    pub pixels: Pix,
 }
 
 /// True for HEIF-family still-image extensions decoded via WIC.
@@ -38,7 +41,7 @@ pub fn is_heif_extension(path: &Path) -> bool {
 
 #[cfg(windows)]
 mod imp {
-    use super::{Path, WicScaled};
+    use super::{Path, Pix, WicScaled};
     use std::cell::RefCell;
     use windows::core::{HSTRING, Interface};
     use windows::Win32::Foundation::GENERIC_READ;
@@ -149,11 +152,12 @@ mod imp {
         t: &IWICBitmapSourceTransform,
         w: u32,
         h: u32,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<Pix, String> {
         // Ask the codec which output format it can actually produce. For a
         // 32bppRGBA request the Windows JPEG codec answers 24bppBGR (its
         // DCT-scaled path produces 3 bytes per pixel, BGR order), so every
-        // 24/32-bit BGR/RGB variant has to be converted explicitly.
+        // 24/32-bit BGR/RGB variant has to be converted explicitly. 24-bit
+        // output stays RGB (no need to widen to RGBA); 32-bit becomes RGBA.
         let mut fmt = GUID_WICPixelFormat32bppRGBA;
         let _ = unsafe { t.GetClosestPixelFormat(&mut fmt) };
         let is_24 = fmt == GUID_WICPixelFormat24bppBGR || fmt == GUID_WICPixelFormat24bppRGB;
@@ -182,27 +186,32 @@ mod imp {
         .map_err(|e| format!("WIC scaled CopyPixels failed ({e})"))?;
 
         let out_px = (w as usize) * (h as usize);
-        let mut out = Vec::with_capacity(out_px * 4);
         if is_24 {
-            let swap = fmt == GUID_WICPixelFormat24bppBGR;
-            for c in buf.chunks_exact(3) {
-                if swap {
-                    out.extend_from_slice(&[c[2], c[1], c[0], 255]);
-                } else {
-                    out.extend_from_slice(&[c[0], c[1], c[2], 255]);
+            if fmt == GUID_WICPixelFormat24bppBGR {
+                let mut out = Vec::with_capacity(out_px * 3);
+                for c in buf.chunks_exact(3) {
+                    out.extend_from_slice(&[c[2], c[1], c[0]]);
                 }
-            }
-        } else if fmt == GUID_WICPixelFormat32bppRGBA || fmt == GUID_WICPixelFormat32bppPRGBA {
-            for c in buf.chunks_exact(4) {
-                out.extend_from_slice(&[c[0], c[1], c[2], 255]);
+                Ok(Pix::Rgb(out))
+            } else {
+                // 24bppRGB is already in the order we want.
+                buf.truncate(out_px * 3);
+                Ok(Pix::Rgb(buf))
             }
         } else {
-            // 32bpp BGR / BGRA / PBGRA: swap red and blue; force opaque.
-            for c in buf.chunks_exact(4) {
-                out.extend_from_slice(&[c[2], c[1], c[0], 255]);
+            let mut out = Vec::with_capacity(out_px * 4);
+            if fmt == GUID_WICPixelFormat32bppRGBA || fmt == GUID_WICPixelFormat32bppPRGBA {
+                for c in buf.chunks_exact(4) {
+                    out.extend_from_slice(&[c[0], c[1], c[2], 255]);
+                }
+            } else {
+                // 32bpp BGR / BGRA / PBGRA: swap red and blue; force opaque.
+                for c in buf.chunks_exact(4) {
+                    out.extend_from_slice(&[c[2], c[1], c[0], 255]);
+                }
             }
+            Ok(Pix::Rgba(out))
         }
-        Ok(out)
     }
 
     /// Decode a JPEG using WIC's DCT-scaled decoder, aiming for `max_dim` on
