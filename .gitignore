@@ -1,0 +1,8 @@
+# Rust build output
+/target/
+**/*.pdb
+
+# Local tool/session state
+.gravitas/
+
+# NOTE: photust.exe in the repo root is intentional — portable binary deliverable.

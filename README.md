@@ -1,0 +1,128 @@
+# Photust
+
+A super-fast, lightweight Picasa-style photo & video viewer for Windows, written in Rust.
+
+Photust opens photos **instantly** and uses very little memory while you flip through a
+folder — no library import, no database, no waiting. Double-click a picture (or a whole
+folder) and start browsing with the arrow keys.
+
+![Photust viewer](assets/photust.ico)
+
+## Quick start — no installation needed
+
+1. Download **`photust.exe`** from this repo (it sits in the root) or from the
+   [Releases](../../releases) page.
+2. Double-click it. That's it — it's fully portable, nothing to install.
+
+> Video playback uses [VLC](https://www.videolan.org/vlc/)'s engine (`libvlc`) if you have
+> VLC installed. Without VLC, photos still work perfectly and videos open in your default
+> video player. You can also drop a VLC folder next to `photust.exe`
+> (`photust.exe`, `VLC\libvlc.dll`, `VLC\plugins\…`) to make the portable copy play video anywhere.
+
+## Install (recommended)
+
+For desktop/start-menu shortcuts and Windows “Open with” / Default Apps registration,
+run the friendly setup wizard:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\installer\Photust-Setup.ps1
+```
+
+The wizard offers three choices:
+
+- **Install** — per-user install to `%LOCALAPPDATA%\Programs\Photust`, with shortcuts,
+  file associations and an entry in *Settings → Apps*, so you can uninstall from there.
+- **Portable** — copies `photust.exe` to a folder you choose. No registry uninstall entry;
+  delete the folder to remove it.
+- **Uninstall** — removes the installed copy and its registrations.
+
+Prefer the command line? The underlying script is `installer\install-photust.ps1`
+(`-Uninstall`, `-OpenDefaultApps`, `-DestinationDir`, `-Portable`, … switches available),
+and the wizard also accepts silent switches (`-SilentInstall`, `-SilentPortable`,
+`-SilentUninstall`).
+
+After installing, open **Settings → Apps → Default apps** once and pick Photust for the
+photo/video types you care about — Windows requires that one manual step.
+
+## HEIC / HEIF photos
+
+HEIF/HEIC (and AVIF where available) stills are decoded through Windows' own imaging
+codec (WIC), the same stack Explorer uses. For those files Windows needs Microsoft's free
+store extensions:
+
+- **HEIF Image Extensions** (required for `.heic` / `.heif`)
+- **HEVC Video Extensions** (required when the HEIF image is HEVC-coded, and for HEVC video fallback)
+
+Everything else — JPEG, PNG, WebP, BMP, GIF, TIFF, RAW previews (CR2/NEF/ARW/DNG/…),
+and video including **HEVC/H.265** in MP4/MKV/MOV/3GP containers (hardware-accelerated
+through VLC when present) — works out of the box.
+
+## Controls
+
+| Input | Action |
+|---|---|
+| `←` / `→` | Previous / next photo or video |
+| Click a thumbnail in the bottom strip | Jump to that photo |
+| Click the photo | Close (Picasa-style) |
+| Double-click / `Space` | Toggle fit ↔ 1:1 actual pixels |
+| Scroll wheel, `↑` / `↓` | Zoom in / out |
+| Drag (when zoomed) | Pan |
+| `R` | Rotate 90° |
+| `F` | Show / hide the filmstrip |
+| Video: click / `Space` | Play / pause |
+| `Esc` or button `×` | Close |
+
+Drop a photo, video or folder onto the window anytime to open it.
+
+## Supported formats
+
+- **Images:** JPEG, PNG, WebP, BMP, GIF, TIFF, ICO, QOI, TGA, PNM, CR2/CR3, NEF, ARW,
+  DNG, ORF, RW2, RAF, PEF, SRW, HEIC/HEIF, AVIF
+- **Video:** MP4, MKV, AVI, MOV, WMV, WebM, FLV, TS/MTS/M2TS, MPG/MPEG, 3GP/3G2, OGV,
+  VOB, ASF, RMVB, DIVX, and raw HEVC (`.hevc` / `.h265` / `.265`) — via VLC when installed.
+
+## Build from source
+
+```powershell
+cargo build --release
+copy target\release\photust.exe .\photust.exe   # portable exe in the repo root
+```
+
+Requires a stable Rust toolchain (`rustup`). The release binary embeds the icon
+(`assets\photust.rc`) and is a single self-contained exe for photos
+(video needs VLC, system or bundled next to the exe).
+
+## How it stays fast and light
+
+- Decoding is **latest-wins**: rapid arrow presses never queue stale photos and never
+  decode skipped ones. One decoder thread serves the photo on screen; thumbnail workers
+  wait while the main photo decodes, so the filmstrip can't starve it.
+- EXIF orientation is applied **after** downscaling (and pure rotations are done by the
+  GPU at draw time) — portrait phone photos avoid a second full-size pixel copy.
+- Thumbnails use embedded EXIF previews when present, an on-disk cache otherwise
+  (bounded), and only the filmstrip's visible thumbnails are decoded.
+- At most two full-size frames are kept in RAM. No full-resolution neighbour prefetch.
+
+## Project layout
+
+```
+photust.exe                  portable binary (repo root)
+src/
+  main.rs                    entry point, window setup
+  app.rs                     UI, navigation, filmstrip, shortcuts
+  cache.rs                   latest-wins decode queues + thumbnail cache
+  decoder.rs                 JPEG (zune-jpeg), RAW previews, HEIF routing, resize
+  heif_wic.rs                HEIF/HEIC/AVIF via Windows WIC
+  scanner.rs                 folder scan, natural sorting, format classification
+  video.rs                   optional libVLC playback (system or bundled VLC)
+  win_blur.rs                Picasa-style darkened desktop backdrop
+assets/                      icon + Windows resource file
+installer/
+  Photust-Setup.ps1          friendly setup wizard (install / portable / uninstall)
+  install-photust.ps1        underlying installer used by the wizard
+.github/workflows/           CI release build
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).
