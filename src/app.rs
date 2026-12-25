@@ -53,6 +53,10 @@ pub struct PhotustApp {
     current_img_size: (u32, u32),
     current_load_err: Option<String>,
     loading_index: Option<usize>,
+    /// Transient user-visible message (e.g. a failed Delete). Rendered as an
+    /// overlay ABOVE the photo so a failure is never mistaken for "nothing
+    /// happened" — earlier such errors were hidden behind the image.
+    notice: Option<(String, std::time::Instant)>,
 
     // Captured darkened desktop backdrop (exact Picasa see-through look!)
     pending_backdrop: Option<(u32, u32, Vec<u8>)>,
@@ -91,6 +95,7 @@ impl PhotustApp {
             current_img_size: (0, 0),
             current_load_err: None,
             loading_index: None,
+            notice: None,
             pending_backdrop: backdrop,
             backdrop_tex: None,
             thumb_tex: HashMap::new(),
@@ -121,11 +126,18 @@ impl PhotustApp {
         let (entries, idx) = scan_target(&target);
 
         self.video.stop();
+        self.video.current_path = None;
         self.video_tex = None;
         self.cache.clear_for_new_folder();
         self.thumb_tex.clear();
         self.current_tex = None;
+        self.current_gpu_rot = 0;
+        self.current_img_size = (0, 0);
         self.current_load_err = None;
+        // Also reset here: an empty folder must not inherit a pending state
+        // from the previous one (that kept the UI repainting every 16 ms).
+        self.loading_index = None;
+        self.notice = None;
         self.entries = entries;
         self.current = idx;
         self.reset_view();
@@ -255,9 +267,13 @@ impl PhotustApp {
             crate::platform::recycle_file(&entry.path)
         };
         if let Err(e) = result {
-            self.current_load_err = Some(format!("Could not delete {}:\n{}", entry.file_name, e));
+            self.notice = Some((
+                format!("Could not delete \"{}\" — {}", entry.file_name, e),
+                std::time::Instant::now(),
+            ));
             return;
         }
+        self.notice = None;
 
         // Indexes shift after removal — every index-keyed map must go.
         self.thumb_tex.clear();
@@ -352,7 +368,14 @@ impl PhotustApp {
                     }
                 }
                 Err(err) => {
-                    if msg.index == self.current {
+                    // Path check too: a stale failure from the old folder must
+                    // not mark an unrelated photo at the same index as broken.
+                    let path_matches = self
+                        .entries
+                        .get(msg.index)
+                        .map(|e| e.path == msg.path)
+                        .unwrap_or(false);
+                    if path_matches && msg.index == self.current {
                         self.current_load_err = Some(err);
                         self.loading_index = None;
                     }
@@ -620,6 +643,7 @@ impl eframe::App for PhotustApp {
 
                 // Slim edge-to-edge filmstrip + classic Picasa vector toolbar
                 self.draw_bottom_chrome(ui, screen_rect, ctx);
+                self.draw_notices(ui, screen_rect, ctx);
             });
     }
 }
@@ -817,17 +841,52 @@ impl PhotustApp {
                     Color32::WHITE,
                 );
             }
-        } else if let Some(ref err) = self.current_load_err {
-            ui.painter().text(
-                stage.center(),
-                Align2::CENTER_CENTER,
-                format!("Could not decode image:\n{}", err),
-                FontId::proportional(14.0),
-                Color32::from_rgb(255, 165, 165),
-            );
-        } else {
+        } else if self.current_load_err.is_none() {
             ctx.request_repaint();
         }
+    }
+
+    /// Overlay toasts above the photo so errors (failed delete, undecodable
+    /// file) are always visible — even while a texture is on screen.
+    fn draw_notices(&mut self, ui: &mut egui::Ui, screen_rect: Rect, ctx: &egui::Context) {
+        let now = std::time::Instant::now();
+        if let Some((_, t)) = &self.notice {
+            if now.duration_since(*t).as_secs_f32() > 6.0 {
+                self.notice = None;
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            }
+        }
+        let text = if let Some((msg, _)) = &self.notice {
+            Some(msg.clone())
+        } else {
+            self.current_load_err
+                .as_ref()
+                .map(|err| format!("Could not decode image — {}", err))
+        };
+        let Some(text) = text else { return };
+        let galley = ui.painter().layout(
+            text,
+            FontId::proportional(12.5),
+            Color32::from_rgb(255, 225, 225),
+            520.0,
+        );
+        let pad = Vec2::new(14.0, 8.0);
+        let rect = Rect::from_center_size(
+            Pos2::new(screen_rect.center().x, screen_rect.top() + 46.0),
+            galley.size() + pad * 2.0,
+        );
+        ui.painter().rect_filled(
+            rect,
+            Rounding::same(6.0),
+            Color32::from_rgba_unmultiplied(110, 26, 26, 235),
+        );
+        ui.painter().rect_stroke(
+            rect,
+            Rounding::same(6.0),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 60)),
+        );
+        ui.painter().galley(rect.center() - galley.size() * 0.5, galley, Color32::WHITE);
     }
 
     fn draw_video_stage(&mut self, ui: &mut egui::Ui, stage: Rect) {
@@ -847,6 +906,14 @@ impl PhotustApp {
                 rect,
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                 Color32::WHITE,
+            );
+        } else if self.video.is_unavailable() {
+            ui.painter().text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "VLC was not found.\nInstall VLC to play video here, or press Space / click to open in your default player.",
+                FontId::proportional(13.5),
+                Color32::from_rgb(210, 220, 235),
             );
         } else {
             ui.painter().text(
@@ -982,6 +1049,20 @@ impl PhotustApp {
             let x0 = strip_rect.center().x - drawn_w * 0.5;
             let cy = strip_rect.center().y;
 
+            // Queue missing thumbnails nearest-to-current FIRST (current photo,
+            // then ±1, ±2…) so the active slot and its immediate neighbours
+            // fill before the far edges of the strip.
+            let mut missing: Vec<(usize, usize)> = (start..end)
+                .filter(|&i| {
+                    self.entries[i].kind == MediaKind::Image && !self.thumb_tex.contains_key(&i)
+                })
+                .map(|i| (i.abs_diff(self.current), i))
+                .collect();
+            missing.sort_unstable();
+            for (_, i) in missing {
+                self.cache.request_thumb(i, &self.entries[i]);
+            }
+
             let mut clicked_idx = None;
             for i in start..end {
                 let x = x0 + (i - start) as f32 * slot_w;
@@ -989,10 +1070,6 @@ impl PhotustApp {
                     Pos2::new(x, cy - THUMB_H * 0.5),
                     Vec2::new(THUMB_W, THUMB_H),
                 );
-
-                if self.entries[i].kind == MediaKind::Image && !self.thumb_tex.contains_key(&i) {
-                    self.cache.request_thumb(i, &self.entries[i]);
-                }
 
                 let is_cur = i == self.current;
                 if let Some(tex) = self.thumb_tex.get(&i) {

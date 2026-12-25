@@ -17,7 +17,12 @@ use egui::ViewportBuilder;
 fn main() -> eframe::Result<()> {
     // Capture the desktop/Explorer BEFORE creating the window (~3 ms via BitBlt)
     // so Photust shows the exact Picasa see-through dark overlay reliably on every GPU!
-    let backdrop = win_blur::capture_screen_rgba();
+    // Cap at 1920px on the long edge: on a 4K display this cuts the backdrop's
+    // RAM + VRAM footprint from ~33 MB to ~8 MB; the backdrop is darkened and
+    // behind the photo, so the softening is invisible.
+    let backdrop = win_blur::capture_screen_rgba().map(|(w, h, px)| {
+        decoder::resize_rgba_fast(w, h, px, 1920, fast_image_resize::FilterType::Bilinear)
+    });
     let initial_target = std::env::args().nth(1).map(PathBuf::from);
 
     let viewport = ViewportBuilder::default()

@@ -220,7 +220,7 @@ if (-not $Portable) {
 $uninstKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Photust"
 New-Item -Path $uninstKey -Force | Out-Null
 Set-ItemProperty -Path $uninstKey -Name "DisplayName" -Value "Photust"
-Set-ItemProperty -Path $uninstKey -Name "DisplayVersion" -Value "0.3.1"
+Set-ItemProperty -Path $uninstKey -Name "DisplayVersion" -Value "0.3.2"
 Set-ItemProperty -Path $uninstKey -Name "Publisher" -Value "Photust"
 Set-ItemProperty -Path $uninstKey -Name "InstallLocation" -Value $InstallDir
 Set-ItemProperty -Path $uninstKey -Name "DisplayIcon" -Value $IconTarget

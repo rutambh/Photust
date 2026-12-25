@@ -148,12 +148,54 @@ fn apply_orientation(mut w: u32, mut h: u32, pixels: Vec<u8>, orientation: u32) 
             }
             (w, h, out)
         }
+        4 => {
+            // Mirror vertically.
+            let mut out = vec![0u8; pixels.len()];
+            for y in 0..uh {
+                let src_row = (uh - 1 - y) * uw;
+                let dst_row = y * uw;
+                for x in 0..uw {
+                    let src = (src_row + x) * 4;
+                    let dst = (dst_row + x) * 4;
+                    out[dst..dst + 4].copy_from_slice(&pixels[src..src + 4]);
+                }
+            }
+            (w, h, out)
+        }
+        5 => {
+            // Transpose (mirror + rotate 270°): dims swap.
+            let mut out = vec![0u8; pixels.len()];
+            for x in 0..uh {
+                // x = destination column (= source row)
+                for y in 0..uw {
+                    // y = destination row (= source column)
+                    let src = (x * uw + y) * 4;
+                    let dst = (y * uh + x) * 4;
+                    out[dst..dst + 4].copy_from_slice(&pixels[src..src + 4]);
+                }
+            }
+            std::mem::swap(&mut w, &mut h);
+            (w, h, out)
+        }
         6 => {
             let mut out = vec![0u8; pixels.len()];
             for y in 0..uh {
                 for x in 0..uw {
                     let src = (y * uw + x) * 4;
                     let dst = (x * uh + (uh - 1 - y)) * 4;
+                    out[dst..dst + 4].copy_from_slice(&pixels[src..src + 4]);
+                }
+            }
+            std::mem::swap(&mut w, &mut h);
+            (w, h, out)
+        }
+        7 => {
+            // Transverse (mirror + rotate 90°): dims swap.
+            let mut out = vec![0u8; pixels.len()];
+            for x in 0..uh {
+                for y in 0..uw {
+                    let src = ((uh - 1 - x) * uw + (uw - 1 - y)) * 4;
+                    let dst = (y * uh + x) * 4;
                     out[dst..dst + 4].copy_from_slice(&pixels[src..src + 4]);
                 }
             }

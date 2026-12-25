@@ -291,6 +291,11 @@ impl VideoPlayer {
         self.init_rx.is_some() && !self.init_failed
     }
 
+    /// True when libvlc could not be loaded at all (e.g. VLC not installed).
+    pub fn is_unavailable(&self) -> bool {
+        self.init_failed
+    }
+
     /// Select a video and immediately AUTOPLAY it.
     pub fn select_and_autoplay(&mut self, path: &Path) {
         if self.current_path.as_deref() == Some(path) && self.started {
