@@ -1,4 +1,4 @@
-# Photust — End-to-End Review (v0.3.4)
+# Photust — End-to-End Review (v0.3.5)
 
 Scope: whole app, stack, data flow, memory and speed budgets, remaining risks and a
 prioritised improvement roadmap. Primary goals: **fastest image loading** and
@@ -20,18 +20,19 @@ main.rs
         │  load_current() / navigate()
         ├─ MediaCache (cache.rs)
         │     ├─ FullQueue ── 1 decoder thread ──▶ full_rx ──▶ reused GPU texture ("current_photo")
-        │     │      latest-wins slot; no neighbor prefetch
-        │     └─ 2–4 thumb workers ──▶ thumb_rx ──▶ GPU thumb textures (cap 120)
+        │     │      latest-wins slot (photo actually navigated to only)
+        │     ├─ PrefetchQueue ── 1 below-normal-priority thread ──▶ ±1 neighbours into LRU (cap 3)
+        │     └─ 2–6 thumb workers ──▶ thumb_rx ──▶ GPU thumb textures (cap 120)
         │            embedded EXIF preview first, else WIC scaled decode
         │            on-disk cache (bounded to 2000 files)
         ├─ VideoPlayer (video.rs)  libvlc loaded lazily in background thread; optional
         └─ draw: backdrop → photo stage → caption → filmstrip → toolbar → notices → version
 ```
 
-Threads: UI (egui + GL), 1 folder scanner, 1 full-image decoder, 2–4 thumbnail workers,
-1 one-shot VLC init, plus VLC's own threads. Cross-thread communication uses channels;
-results are generation- or path-verified before use so stale work after a folder switch or
-delete cannot alias onto the wrong photo.
+Threads: UI (egui + GL), 1 folder scanner, 1 full-image decoder, 1 below-normal-priority
+neighbour prefetcher, 2–6 thumbnail workers, 1 one-shot VLC init, plus VLC's own threads.
+Cross-thread communication uses channels; results are generation- or path-verified before
+use so stale work after a folder switch or delete cannot alias onto the wrong photo.
 
 ### Tech stack
 
@@ -141,6 +142,39 @@ delete cannot alias onto the wrong photo.
   pixel buffers go back to the player's spare pool. `ColorImage::from_rgba_unmultiplied`
   (per-pixel premultiply pass) is gone.
 
+**Real-folder performance pass (0.3.5)**
+
+Reported on a real folder of 151 files (~1.15 GB, 142 JPGs including 64 MP
+9280×6944 phone photos with no embedded EXIF thumbnail, 9 MP4s) on a 4-core/8-thread
+laptop with an HDD and a 3440×1440 display at 125% scaling.
+
+- **Why "Next" took ~0.5 s to clear the blurred placeholder:** the adaptive preview
+  budget is 3440 px on this display. For a 64 MP JPEG the WIC rungs are 9280/4640/2320/1160;
+  the old 75% threshold rejected the 2320 rung (67% of 3440), so WIC decoded the 4640 rung
+  (~16 MP) and then resized it down to 3440×2574, converted 8.85 MP to `Color32` and
+  uploaded that. Best-of-3 measured 325–465 ms per photo at 3440 (about the 0.5 s the
+  user saw once upload/repaint is included), and the 35 MB frame filled the 2-frame LRU.
+  Nothing prefetched the next photo.
+- **Lower-rung threshold 75% → 65%**: on 3440 the 2320 rung (1736×2320, ~16 MB) is chosen
+  directly with no post-resize; it still exceeds the fit-on-screen size in physical pixels,
+  and zooming in still triggers the lazy native decode. 4K (3840) still keeps the 4640 rung
+  because 2320 < 65%. Measured 64 MP preview: 203/169 ms (best of 3); 50 MP 6144×8192:
+  175 ms; 24 MP 6000×4000: 143 ms.
+- **In-place WIC pixel conversion**: `copy_pixels_at` swaps BGR→RGB / forces alpha in the
+  buffer it already allocated instead of building a second full-frame `Vec`.
+- **Neighbour prefetch**: a separate below-normal-priority thread decodes the next photo
+  first, then the previous one, into a 3-frame LRU (current + both neighbours). It starts
+  140 ms after the current photo becomes visible and only once visible filmstrip
+  thumbnails are done, so it never competes with the main decode, native zoom decode or a
+  cold thumbnail burst. Plans are generation-cancelled on navigation/folder change, stale
+  results are dropped, and prefetch failures are remembered so broken files aren't
+  retried. After the pause, Next/Prev are RAM-cache hits (GPU upload only). Worst-case
+  frame RAM drops from ~70 MB (2 × 35 MB at 3440) to ~48 MB (3 × 16 MB at 2320).
+- **Thumbnail throughput**: worker pool scales `cores × 3/4` clamped 2–6 (was cores/2
+  clamped 2–4; 6 workers on 8 threads). 12 cold no-EXIF 64 MP fallback thumbs: 4 workers
+  544 ms → 6 workers 416 ms → 8 workers 384 ms. The other 100 JPGs in the folder use
+  embedded EXIF thumbs (<1 ms). Unit test added for prefetch ordering and cached-skip.
+
 ---
 
 ## 3. Current cost model (synthetic 4096×3072 EXIF-6 JPEG, 3.87 MB, best of runs)
@@ -157,9 +191,16 @@ delete cannot alias onto the wrong photo.
 Full-path speedup ≈ 2.2×, thumbnail fallback ≈ 2.6×; peak decode memory fell from ~70 MB
 to ~25 MB. Warm thumbnails and EXIF thumbnails are unchanged (<1 ms).
 
-v0.3.4 leaves the JPEG path unchanged; it extends the 4K case to the native 4096 rung
+v0.3.4 leaves the 12 MP JPEG path unchanged; it extends the 4K case to the native 4096 rung
 (no post-resize pass), makes non-WIC opaque decodes RGB-only until the final Color32
 write (~25% less peak on those paths), and removes the video per-frame clone/premultiply.
+
+v0.3.5 targets very large (24–64 MP) JPEGs on high-DPI ultrawides: a real 64 MP
+(9280×6944) JPEG preview at a 3440 budget goes from 325–465 ms (4640 rung + resize to
+3440×2574, ~35 MB `Color32`) to 169–203 ms (2320 rung directly, 1736×2320, ~16 MB
+`Color32`). With the neighbour prefetcher warm, Next/Prev are RAM-cache hits (texture
+upload only), and worst-case frame RAM is ~48 MB (3 × 16 MB) instead of ~70 MB
+(2 × 35 MB). Cold no-EXIF fallback thumbnails run 6-wide instead of 4-wide.
 
 **Takeaway:** steady-state is lean and the biggest spikes are gone. Remaining memory is
 mostly the unavoidable 2-frame LRU plus CPU/GPU copies inherent to `ColorImage` and
@@ -184,7 +225,7 @@ OpenGL upload.
    the folder is reopened.
 5. **Lazy full-res is one-shot per view.** It requests native resolution once per photo
    view when zoom exceeds the decoded buffer; it does not downgrade after zooming back
-   out (the 2-frame LRU keeps it until navigating away).
+   out (the 3-frame LRU keeps it until navigating away, evicting a prefetched neighbour).
 6. **Fallback decoders still read whole files / full frames.** RAW scans the whole file
    for the largest embedded JPEG (un-mapped); non-JPEG still decodes the full frame
    before downscaling (now RGB when opaque). Memory-mapped/streamed RAW scanning and
@@ -226,6 +267,15 @@ OpenGL upload.
 - Video frame handoff without cloning, recycled upload buffers, no premultiply pass.
 - In-app update hint via silent WinHTTP check of `main/Cargo.toml` version.
 
+### Done in 0.3.5 (real huge-photo folder)
+
+- WIC lower-rung acceptance 75% → 65%: 3440 ultrawide decodes 64 MP JPEGs at the 2320 rung
+  directly, no 4640-rung decode + resize pass; 4K still takes the upper rung.
+- In-place BGR→RGB / alpha conversion in WIC buffers (no second full-frame allocation).
+- Below-normal-priority neighbour prefetch with 140 ms idle debounce and thumbnail-priority
+  gating, generation cancellation on navigation/folder changes, failed-file memory.
+- 2–6 thumbnail workers. Unit test for prefetch ordering and cached-skip.
+
 ### Next — biggest remaining levers
 
 1. **HEIF rotation verification** with real portrait iPhone samples (`irot`/EXIF).
@@ -253,17 +303,19 @@ OpenGL upload.
 
 ## 6. Summary answer to "how can we improve?"
 
-- The app's architecture matches the goals: one latest-wins decoder, RAM bounded to two
-  frames, lean GPU caches, sub-ms warm thumbnails, optional VLC, and now DCT-scaled
-  JPEG decode for both previews and thumbnail fallbacks.
+- The app's architecture matches the goals: one latest-wins decoder, a low-priority ±1
+  prefetcher into a bounded 3-frame LRU, lean GPU caches, sub-ms warm thumbnails, optional
+  VLC, and now DCT-scaled JPEG decode for both previews and thumbnail fallbacks.
 - **For speed:** scaled decode delivered the largest win (preview ~132 → ~60 ms,
-  thumbnail fallback ~113 → ~43 ms on a 12 MP JPEG); v0.3.4 adds adaptive resolution for
-  high-DPI/4K displays, a live folder watcher, lazy native decode on zoom, and a
-  copy-free video frame handoff.
+  thumbnail fallback ~113 → ~43 ms on a 12 MP JPEG); v0.3.4 added adaptive resolution for
+  high-DPI/4K displays, a live folder watcher, lazy native decode on zoom, and a copy-free
+  video frame handoff. v0.3.5 cuts 64 MP previews at a 3440 budget from ~325–465 ms to
+  ~170–200 ms and makes paused Next/Prev RAM-cache hits via background prefetch.
 - **For memory:** per-decode peak dropped from ~70 MB to ~25 MB; steady state is
-  ≈35 MB RAM + ≈16 MB VRAM. Opaque non-WIC paths are now RGB through resize (no RGBA
-  intermediate); a compressed high-DPI thumbnail cache and mapped RAW scanning are the
-  next easy wins.
+  ≈35 MB RAM + ≈16 MB VRAM (huge-photo preview frames are now ~16 MB each, 3-frame LRU
+  ≈48 MB worst case instead of ~70 MB). Opaque non-WIC paths are RGB through resize (no
+  RGBA intermediate); a compressed high-DPI thumbnail cache and mapped RAW scanning are
+  the next easy wins.
 - **For reliability:** tests cover EXIF 1–8, scaled rung path, thumbnail fallback,
   natural sort, RGB/RGBA intermediates, alpha preservation, the folder watcher and the
   update version parser; after that, verify HEIC orientation and gate clippy/fmt.

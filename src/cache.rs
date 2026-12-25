@@ -18,6 +18,8 @@ pub struct FullImageResult {
     pub index: usize,
     pub path: PathBuf,
     pub result: Result<DecodedImage, String>,
+    /// True when produced by the low-priority neighbour prefetcher.
+    pub prefetch: bool,
 }
 
 pub struct ThumbResult {
@@ -38,9 +40,8 @@ struct FullJob {
 
 /// Latest-wins single slot so rapid arrow presses NEVER queue stale work:
 /// a new press overwrites the pending job before the one worker picks it up.
-/// There is deliberately NO ±1 full-res prefetch anymore — with the cheaper
-/// decoder, prefetch only stole CPU from the photo actually on screen and
-/// held extra ~20 MB frames in RAM during navigation.
+/// Only the photo actually navigated to runs here; neighbour prefetching has
+/// its own lower-priority thread (see `PrefetchQueue`).
 struct FullQueue {
     current: Mutex<Option<FullJob>>,
     cv: Condvar,
@@ -85,6 +86,75 @@ impl FullQueue {
     fn is_decoding(&self) -> bool {
         self.decoding.load(Ordering::Acquire)
     }
+
+    fn is_wanted(&self, index: usize) -> bool {
+        self.wanted_index.load(Ordering::Acquire) == index
+    }
+}
+
+struct PrefetchState {
+    /// Pending neighbour jobs in priority order (next photo, previous photo),
+    /// each tagged with the plan generation it belongs to.
+    jobs: std::collections::VecDeque<(u64, FullJob)>,
+    /// Bumped whenever the current photo or folder changes, so a decode that
+    /// was already in flight is dropped instead of polluting the LRU.
+    generation: u64,
+}
+
+/// Latest-wins queue for the background neighbour prefetcher. Decoding runs
+/// on its own low-priority thread, so a prefetch can NEVER delay the photo the
+/// user actually navigated to (the main decoder is a separate thread).
+struct PrefetchQueue {
+    state: Mutex<PrefetchState>,
+    cv: Condvar,
+    decoding: std::sync::atomic::AtomicBool,
+}
+
+impl PrefetchQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(PrefetchState {
+                jobs: std::collections::VecDeque::new(),
+                generation: 0,
+            }),
+            cv: Condvar::new(),
+            decoding: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Replace the pending prefetch plan with `jobs` (priority order) and
+    /// invalidate any prefetch already decoding under the previous plan.
+    fn plan(&self, jobs: Vec<FullJob>) {
+        let mut st = self.state.lock().unwrap();
+        st.generation = st.generation.wrapping_add(1);
+        let generation = st.generation;
+        st.jobs.clear();
+        st.jobs.extend(jobs.into_iter().map(|job| (generation, job)));
+        drop(st);
+        self.cv.notify_all();
+    }
+
+    /// Drop pending jobs and reject any prefetch currently decoding.
+    fn clear(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.generation = st.generation.wrapping_add(1);
+        st.jobs.clear();
+        drop(st);
+    }
+
+    fn pop_next(&self) -> (u64, FullJob) {
+        let mut st = self.state.lock().unwrap();
+        loop {
+            if let Some(item) = st.jobs.pop_front() {
+                return item;
+            }
+            st = self.cv.wait(st).unwrap();
+        }
+    }
+
+    fn is_current_generation(&self, generation: u64) -> bool {
+        self.state.lock().unwrap().generation == generation
+    }
 }
 
 enum ThumbRequest {
@@ -94,6 +164,10 @@ enum ThumbRequest {
 pub struct MediaCache {
     full_ram: LruCache<usize, Arc<DecodedImage>>,
     full_queue: Arc<FullQueue>,
+    prefetch: Arc<PrefetchQueue>,
+    /// Neighbour indexes whose prefetch failed in this folder session, so a
+    /// broken file is not re-decoded on every plan. Cleared when indexes shift.
+    prefetch_failed: ahash::AHashSet<usize>,
     pub full_rx: Receiver<FullImageResult>,
     thumb_tx: Sender<ThumbRequest>,
     pub thumb_rx: Receiver<ThumbResult>,
@@ -160,9 +234,59 @@ impl MediaCache {
                         index: job.index,
                         path: job.path,
                         result,
+                        prefetch: false,
                     });
                 }
             });
+        }
+
+        // Low-priority neighbour prefetch thread: decodes the next/previous
+        // photos while the user pauses on the current one, so pressing an
+        // arrow is an instant RAM-cache hit. It is a separate thread from the
+        // main decoder, so navigation never queues behind a prefetch.
+        let prefetch = Arc::new(PrefetchQueue::new());
+        {
+            let pq = prefetch.clone();
+            let tx = full_res_tx.clone();
+            let q = full_queue.clone();
+            std::thread::Builder::new()
+                .name("photust-prefetch".into())
+                .spawn(move || {
+                    #[cfg(windows)]
+                    unsafe {
+                        use windows::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                        };
+                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                    }
+                    loop {
+                        let (generation, job) = pq.pop_next();
+                        // A newer plan superseded this job while it waited.
+                        if !pq.is_current_generation(generation) {
+                            continue;
+                        }
+                        // The main decoder is already on this photo; its own
+                        // result will fill the cache.
+                        if q.is_wanted(job.index) {
+                            continue;
+                        }
+                        pq.decoding.store(true, Ordering::Release);
+                        let result = decode_image_file(&job.path, job.max_dim);
+                        pq.decoding.store(false, Ordering::Release);
+                        // Deliver if the plan is still current, or if the user
+                        // navigated to this very photo while it was decoding
+                        // (the result is then a valid faster answer).
+                        if pq.is_current_generation(generation) || q.is_wanted(job.index) {
+                            let _ = tx.send(FullImageResult {
+                                index: job.index,
+                                path: job.path,
+                                result,
+                                prefetch: true,
+                            });
+                        }
+                    }
+                })
+                .ok();
         }
 
         let (thumb_tx, thumb_worker_rx) = bounded::<ThumbRequest>(256);
@@ -175,7 +299,7 @@ impl MediaCache {
         let cores = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
-        let num_thumb_workers = (cores / 2).clamp(2, 4);
+        let num_thumb_workers = (cores * 3 / 4).clamp(2, 6);
         let pending_thumbs = Arc::new(AtomicUsize::new(0));
         for _ in 0..num_thumb_workers {
             let rx = thumb_worker_rx.clone();
@@ -207,11 +331,13 @@ impl MediaCache {
         }
 
         Self {
-            // Current + previous photo only. A third frame (~20 MB at 2560px)
-            // bought nothing once neighbor prefetch went away, and A→B→A
-            // navigation stays instant with capacity 2.
-            full_ram: LruCache::new(NonZeroUsize::new(2).unwrap()),
+            // Current + one neighbour on each side. With 2320 px previews a
+            // 64 MP photo is ~16 MB per frame, so this stays ~48 MB worst case
+            // while making Next and Prev instant after a short idle pause.
+            full_ram: LruCache::new(NonZeroUsize::new(3).unwrap()),
             full_queue,
+            prefetch,
+            prefetch_failed: ahash::AHashSet::new(),
             full_rx,
             thumb_tx,
             thumb_rx,
@@ -233,6 +359,8 @@ impl MediaCache {
 
     /// Immediately prioritize `index` and discard any previously queued stale photo.
     pub fn request_current(&mut self, index: usize, entry: &MediaEntry) {
+        // A real (non-cached) navigation supersedes any neighbour prefetch.
+        self.prefetch.clear();
         if entry.kind != MediaKind::Image {
             return;
         }
@@ -247,6 +375,35 @@ impl MediaCache {
         });
     }
 
+    /// Queue neighbour photos (`next`, then `prev`, in that call order) to be
+    /// decoded in the background at preview resolution. Cached, non-image and
+    /// previously failed entries are skipped; an older plan is invalidated.
+    pub fn plan_prefetch(&mut self, neighbors: &[(usize, MediaEntry)]) {
+        let mut jobs = Vec::new();
+        for (index, entry) in neighbors {
+            if entry.kind != MediaKind::Image
+                || self.prefetch_failed.contains(index)
+                || self.full_ram.contains(index)
+            {
+                continue;
+            }
+            jobs.push(FullJob {
+                index: *index,
+                path: entry.path.clone(),
+                max_dim: self.max_tex_dim,
+            });
+        }
+        self.prefetch.plan(jobs);
+    }
+
+    pub fn clear_prefetch(&mut self) {
+        self.prefetch.clear();
+    }
+
+    pub fn mark_prefetch_failed(&mut self, index: usize) {
+        self.prefetch_failed.insert(index);
+    }
+
     /// Re-decode `index` at its native resolution (lazy full-res on zoom).
     /// Used when the screen-space preview is upscaled past the decoded rung:
     /// the worker replaces the cached preview frame in place under the same
@@ -255,6 +412,7 @@ impl MediaCache {
         if entry.kind != MediaKind::Image {
             return;
         }
+        self.prefetch.clear();
         self.full_queue.wanted_index.store(index, Ordering::Release);
         self.full_queue.set_current(FullJob {
             index,
@@ -273,6 +431,7 @@ impl MediaCache {
     /// Notify decoder that user switched to a video so stale image decodes stop immediately.
     pub fn clear_wanted_image(&self) {
         self.full_queue.clear();
+        self.prefetch.clear();
     }
 
     pub fn request_thumb(&mut self, index: usize, entry: &MediaEntry) {
@@ -303,6 +462,8 @@ impl MediaCache {
     pub fn clear_for_new_folder(&mut self) {
         self.full_ram.clear();
         self.full_queue.clear();
+        self.prefetch.clear();
+        self.prefetch_failed.clear();
         self.in_flight_thumb.clear();
     }
 
@@ -313,6 +474,8 @@ impl MediaCache {
     pub fn invalidate_indexes(&mut self) {
         self.full_ram.clear();
         self.full_queue.clear();
+        self.prefetch.clear();
+        self.prefetch_failed.clear();
         self.in_flight_thumb.clear();
     }
 }
@@ -351,4 +514,71 @@ fn load_or_build_thumb(entry: &MediaEntry, cache_dir: Option<&Path>) -> Option<(
     }
 
     Some((w, h, pixels))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tiny_jpeg_entry(name: &str, px: u32) -> MediaEntry {
+        let path = std::env::temp_dir().join(format!(
+            "photust_cache_test_{}_{}.jpg",
+            std::process::id(),
+            name
+        ));
+        let img = image::RgbImage::from_pixel(px, px, image::Rgb([40, 120, 200]));
+        let mut jpeg = Vec::new();
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 80);
+        enc.encode(img.as_raw(), px, px, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        std::fs::write(&path, &jpeg).unwrap();
+        MediaEntry {
+            path,
+            file_name: format!("{name}.jpg"),
+            kind: MediaKind::Image,
+            size_bytes: jpeg.len() as u64,
+            modified_secs: 0,
+        }
+    }
+
+    #[test]
+    fn prefetch_delivers_neighbors_in_priority_order() {
+        let n1 = tiny_jpeg_entry("n1", 32);
+        let n2 = tiny_jpeg_entry("n2", 48);
+        let plan = vec![(7usize, n1.clone()), (8usize, n2.clone())];
+        let mut cache = MediaCache::new(256);
+        cache.plan_prefetch(&plan);
+
+        let mut got = Vec::new();
+        for _ in 0..2 {
+            let msg = cache
+                .full_rx
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .expect("prefetch result");
+            assert!(msg.prefetch);
+            assert!(msg.result.is_ok());
+            got.push((msg.index, msg.path.clone()));
+        }
+        assert_eq!(
+            got,
+            vec![(7, n1.path.clone()), (8, n2.path.clone())],
+            "next photo is prefetched before the previous one"
+        );
+
+        // Cached entries are skipped by later plans.
+        for (i, p) in got.iter() {
+            let img = crate::decoder::decode_image_file(p, 256).unwrap();
+            cache.insert_full(*i, img);
+        }
+        let t = std::time::Instant::now();
+        cache.plan_prefetch(&plan);
+        assert!(cache
+            .full_rx
+            .recv_timeout(std::time::Duration::from_millis(250))
+            .is_err());
+        assert!(t.elapsed().as_millis() < 2000);
+
+        let _ = std::fs::remove_file(&n1.path);
+        let _ = std::fs::remove_file(&n2.path);
+    }
 }

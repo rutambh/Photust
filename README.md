@@ -99,6 +99,14 @@ Requires a stable Rust toolchain (`rustup`). The release binary embeds the icon
 - **DCT-scaled JPEG decoding via Windows WIC**: JPEG previews and thumbnail fallbacks are
   decoded directly at a 1/2, 1/4 or 1/8 rung instead of full resolution and then resized
   — roughly 2–2.5× faster and a fraction of the peak memory (no native-resolution buffer).
+  When the next rung is more than 1.25× the requested target, the rung below is used if it
+  is still at least 65% of the target: on a 3440 px ultrawide a 64 MP photo decodes the
+  2320 px rung directly instead of decoding 4640 px and resampling it down.
+- **Low-priority neighbour prefetch**: after the current photo is visible (and visible
+  filmstrip thumbnails have finished), a separate below-normal-priority thread decodes
+  the next and previous photos into the RAM cache, so pressing an arrow is an instant
+  cache hit. The 140 ms idle pause means rapid arrow presses never start prefetch work,
+  and a prefetch can never delay the photo the user actually navigated to.
 - Decoding is **latest-wins**: rapid arrow presses never queue stale photos and never
   decode skipped ones. One decoder thread serves the photo on screen; thumbnail workers
   wait while the main photo decodes, so the filmstrip can't starve it.
@@ -107,7 +115,8 @@ Requires a stable Rust toolchain (`rustup`). The release binary embeds the icon
 - EXIF orientation is applied **after** downscaling (and pure rotations are done by the
   GPU at draw time) — portrait phone photos avoid a second full-size pixel copy.
 - Thumbnails use embedded EXIF previews when present, an on-disk cache otherwise
-  (bounded), and only the filmstrip's visible thumbnails are decoded.
+  (bounded), and only the filmstrip's visible thumbnails are decoded; the worker pool
+  scales with CPU cores (2–6 workers) so cold huge-photo folders fill quickly.
 - **Folder scanning runs on a worker thread**, so the first frame is immediate even for
   huge or slow folders. A built-in watcher (`FindFirstChangeNotificationW`) refreshes the
   list live — even while the window stays focused — and regaining focus still rescans as
@@ -122,12 +131,14 @@ Requires a stable Rust toolchain (`rustup`). The release binary embeds the icon
   keep a 3-byte RGB intermediate through orientation and SIMD resize, widening only when
   written to the final texture — no full-size RGBA intermediate. Alpha images keep RGBA.
 - Thumbnails use embedded EXIF previews when present, an on-disk cache otherwise
-  (bounded), and only the filmstrip's visible thumbnails are decoded.
+  (bounded), and only the filmstrip's visible thumbnails are decoded; the worker pool
+  scales with CPU cores (2–6 workers) so cold huge-photo folders fill quickly.
 - Video frames are handed off without copying (`Color32` buffer swap returned to libVLC
   after upload) and the upload buffer is reused frame to frame.
 - A background update check (WinHTTP, silent on failure) shows a small "Update vX" hint
   when `main` carries a newer version; clicking opens the releases page.
-- At most two full-size frames are kept in RAM. No full-resolution neighbour prefetch.
+- At most three full-size preview frames are kept in RAM (current + one neighbour on each
+  side); prefetched frames wait in the bounded LRU so Next/Prev are instant after a pause.
 - The version is shown bottom-left, so it's obvious which build is running.
 
 ## Project layout

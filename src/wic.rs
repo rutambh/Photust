@@ -185,41 +185,41 @@ mod imp {
         }
         .map_err(|e| format!("WIC scaled CopyPixels failed ({e})"))?;
 
+        // Convert in place: the temporary buffer becomes the returned RGB/RGBA
+        // buffer, so no second full-frame allocation/copy is needed.
         let out_px = (w as usize) * (h as usize);
         if is_24 {
             if fmt == GUID_WICPixelFormat24bppBGR {
-                let mut out = Vec::with_capacity(out_px * 3);
-                for c in buf.chunks_exact(3) {
-                    out.extend_from_slice(&[c[2], c[1], c[0]]);
+                for c in buf.chunks_exact_mut(3) {
+                    c.swap(0, 2);
                 }
-                Ok(Pix::Rgb(out))
-            } else {
-                // 24bppRGB is already in the order we want.
-                buf.truncate(out_px * 3);
-                Ok(Pix::Rgb(buf))
             }
+            buf.truncate(out_px * 3);
+            Ok(Pix::Rgb(buf))
         } else {
-            let mut out = Vec::with_capacity(out_px * 4);
             if fmt == GUID_WICPixelFormat32bppRGBA || fmt == GUID_WICPixelFormat32bppPRGBA {
-                for c in buf.chunks_exact(4) {
-                    out.extend_from_slice(&[c[0], c[1], c[2], 255]);
+                for c in buf.chunks_exact_mut(4) {
+                    c[3] = 255;
                 }
             } else {
                 // 32bpp BGR / BGRA / PBGRA: swap red and blue; force opaque.
-                for c in buf.chunks_exact(4) {
-                    out.extend_from_slice(&[c[2], c[1], c[0], 255]);
+                for c in buf.chunks_exact_mut(4) {
+                    c.swap(0, 2);
+                    c[3] = 255;
                 }
             }
-            Ok(Pix::Rgba(out))
+            buf.truncate(out_px * 4);
+            Ok(Pix::Rgba(buf))
         }
     }
 
     /// Decode a JPEG using WIC's DCT-scaled decoder, aiming for `max_dim` on
     /// the long edge. Picks the nearest DCT rung; if the next rung above the
-    /// target is far too large (e.g. 4096 px for a 2560 target), accepts the
-    /// rung below instead when it is at least 75% of the target — a 2048 px
-    /// preview of a 12 MP photo costs ~13 MB instead of ~50 MB and decodes
-    /// ~2.5x faster, while still covering 1080p displays 1:1.
+    /// target is far too large (e.g. 4640 px for a 3440 target), accepts the
+    /// rung below instead when it is at least 65% of the target — on a 3440
+    /// ultrawide that is the 2320 rung (~16 MB instead of ~35 MB + a resize
+    /// pass), which still exceeds the on-screen photo's fit size in physical
+    /// pixels, while a 4K target keeps the larger rung because 2320 < 65%.
     pub fn decode_jpeg_scaled_wic(path: &Path, max_dim: u32) -> Result<WicScaled, String> {
         let factory = factory()?;
         let decoder = unsafe {
@@ -255,14 +255,14 @@ mod imp {
 
         if want_long < long && w0.max(h0) as f32 > want_long as f32 * 1.25 {
             // The rung returned is much larger than needed — probe the next
-            // lower rung and take it if it still keeps ≥ 75% of the target.
+            // lower rung and take it if it still keeps ≥ 65% of the target.
             let half = (want_long / 2).max(1);
             let hs = half as f32 / long as f32;
             let hw = ((nat_w as f32 * hs).round() as u32).max(1);
             let hh = ((nat_h as f32 * hs).round() as u32).max(1);
             if let Some((w1, h1)) = closest_size(&transform, hw, hh) {
                 let l1 = w1.max(h1) as f32;
-                if l1 >= want_long as f32 * 0.75 && l1 < w0.max(h0) as f32 {
+                if l1 >= want_long as f32 * 0.65 && l1 < w0.max(h0) as f32 {
                     chosen = (w1, h1);
                 }
             }

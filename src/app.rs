@@ -60,6 +60,13 @@ pub struct PhotustApp {
     fullres_requested: bool,
     current_load_err: Option<String>,
     loading_index: Option<usize>,
+    /// Current photo index for which a neighbour prefetch plan was issued.
+    prefetch_plan_for: Option<usize>,
+    /// When the current photo last became visible; prefetch waits a short
+    /// idle pause after this so rapid arrow-holding never starts prefetch work.
+    ready_at: Instant,
+    /// True while a lazy native-resolution decode is running; no prefetch then.
+    native_pending: bool,
     /// Transient user-visible message (e.g. a failed Delete). Rendered as an
     /// overlay ABOVE the photo so a failure is never mistaken for "nothing
     /// happened" — earlier such errors were hidden behind the image.
@@ -127,6 +134,9 @@ impl PhotustApp {
             fullres_requested: false,
             current_load_err: None,
             loading_index: None,
+            prefetch_plan_for: None,
+            ready_at: Instant::now(),
+            native_pending: false,
             notice: None,
             pending_backdrop: backdrop,
             backdrop_tex: None,
@@ -189,6 +199,8 @@ impl PhotustApp {
         }
         self.watch_dirty = false;
         self.cache.clear_for_new_folder();
+        self.prefetch_plan_for = None;
+        self.native_pending = false;
         self.thumb_tex.clear();
         self.current_tex = None;
         self.current_gpu_rot = 0;
@@ -256,6 +268,8 @@ impl PhotustApp {
         let old_current = self.entries.get(self.current).cloned();
         let current_path = old_current.as_ref().map(|e| e.path.clone());
         self.cache.invalidate_indexes();
+        self.prefetch_plan_for = None;
+        self.native_pending = false;
         self.thumb_tex.clear();
         self.loading_index = None;
         self.current_load_err = None;
@@ -359,6 +373,8 @@ impl PhotustApp {
         self.reset_view();
         self.fullres_requested = false;
         self.current_load_err = None;
+        self.prefetch_plan_for = None;
+        self.native_pending = false;
 
         match entry.kind {
             MediaKind::Image => {
@@ -396,6 +412,11 @@ impl PhotustApp {
         self.reset_view();
         self.fullres_requested = false;
         self.current_load_err = None;
+        self.prefetch_plan_for = None;
+        self.native_pending = false;
+        // The old photo's neighbour plan may be prefetching the photo two
+        // steps away; drop it (and any in-flight result) before navigating.
+        self.cache.clear_prefetch();
 
         match entry.kind {
             MediaKind::Image => {
@@ -424,6 +445,55 @@ impl PhotustApp {
                 self.video.select_and_autoplay(&entry.path);
             }
         }
+    }
+
+    /// After the current photo is visible and the user pauses briefly, ask
+    /// the background prefetcher for its neighbours (next first, then prev)
+    /// so pressing an arrow is an instant RAM-cache hit. Debounced by a short
+    /// idle pause so holding an arrow key never starts prefetch work that
+    /// competes with the main decoder.
+    fn maybe_schedule_prefetch(&mut self, ctx: &egui::Context) {
+        const PREFETCH_IDLE: Duration = Duration::from_millis(140);
+
+        if self.entries.is_empty()
+            || self.native_pending
+            || self.current_tex.is_none()
+            || self.entries[self.current].kind != MediaKind::Image
+        {
+            return;
+        }
+        if self.prefetch_plan_for == Some(self.current) {
+            return;
+        }
+        // Let the visible filmstrip thumbnails finish first on a cold folder:
+        // prefetching neighbours is invisible work and must not steal CPU/disk
+        // from thumbnails the user is waiting to see.
+        if self.cache.has_pending_thumbs() {
+            ctx.request_repaint_after(Duration::from_millis(40));
+            return;
+        }
+        let idle = self.ready_at.elapsed();
+        if idle < PREFETCH_IDLE {
+            ctx.request_repaint_after(PREFETCH_IDLE - idle);
+            return;
+        }
+        let len = self.entries.len();
+        self.prefetch_plan_for = Some(self.current);
+        if len < 2 {
+            self.cache.clear_prefetch();
+            return;
+        }
+        let next = (self.current + 1) % len;
+        let prev = (self.current + len - 1) % len;
+        let mut want = vec![next];
+        if prev != next {
+            want.push(prev);
+        }
+        let neighbors: Vec<(usize, MediaEntry)> = want
+            .into_iter()
+            .filter_map(|i| self.entries.get(i).map(|e| (i, e.clone())))
+            .collect();
+        self.cache.plan_prefetch(&neighbors);
     }
 
     /// Delete the photo/video on screen.
@@ -464,6 +534,8 @@ impl PhotustApp {
         // Indexes shift after removal — every index-keyed map must go.
         self.thumb_tex.clear();
         self.cache.invalidate_indexes();
+        self.prefetch_plan_for = None;
+        self.native_pending = false;
         self.entries.remove(self.current);
         self.current_tex = None;
         self.video_tex = None;
@@ -487,6 +559,7 @@ impl PhotustApp {
     fn upload_current_texture(&mut self, ctx: &egui::Context, img: &DecodedImage) {
         self.current_img_size = (img.orig_width, img.orig_height);
         self.current_gpu_rot = img.gpu_rot;
+        self.ready_at = Instant::now();
         // Zero-copy upload: `DecodedImage` already holds its pixels as an
         // `Arc<ColorImage>`, which is exactly what egui's `ImageData::Color`
         // wants. Reuse the GL texture via `set` instead of allocating a new
@@ -550,11 +623,23 @@ impl PhotustApp {
                         continue;
                     }
                     let is_current = msg.index == self.current;
+                    if msg.prefetch && !is_current {
+                        // Only keep prefetch results for a current neighbour;
+                        // anything else was superseded by navigation.
+                        let len = self.entries.len();
+                        let is_neighbor = len >= 2
+                            && (msg.index == (self.current + 1) % len
+                                || msg.index == (self.current + len - 1) % len);
+                        if !is_neighbor {
+                            continue;
+                        }
+                    }
                     let arc = self.cache.insert_full(msg.index, img);
                     if is_current {
                         self.upload_current_texture(ctx, &arc);
                         self.loading_index = None;
                         self.current_load_err = None;
+                        self.native_pending = false;
                     }
                 }
                 Err(err) => {
@@ -565,9 +650,20 @@ impl PhotustApp {
                         .get(msg.index)
                         .map(|e| e.path == msg.path)
                         .unwrap_or(false);
-                    if path_matches && msg.index == self.current {
+                    if !path_matches {
+                        continue;
+                    }
+                    if msg.prefetch {
+                        // Remember the failure so the neighbour isn't retried
+                        // on every prefetch plan; navigating there decodes it
+                        // through the main worker and reports the error.
+                        self.cache.mark_prefetch_failed(msg.index);
+                        continue;
+                    }
+                    if msg.index == self.current {
                         self.current_load_err = Some(err);
                         self.loading_index = None;
+                        self.native_pending = false;
                     }
                 }
             }
@@ -879,6 +975,7 @@ impl eframe::App for PhotustApp {
         );
 
         self.handle_shortcuts(ctx, stage_rect);
+        self.maybe_schedule_prefetch(ctx);
 
         // Draw captured darkened desktop backdrop (exact Picasa see-through look!)
         let bg_painter = ctx.layer_painter(egui::LayerId::background());
@@ -1142,6 +1239,9 @@ impl PhotustApp {
                     && shown_long_px > have_long * 1.05
                 {
                     self.fullres_requested = true;
+                    self.native_pending = true;
+                    self.prefetch_plan_for = None;
+                    self.cache.clear_prefetch();
                     if let Some(entry) = self.entries.get(self.current) {
                         self.cache.request_native(self.current, entry);
                     }
